@@ -1,0 +1,64 @@
+{
+  "name": "@punk/sdk",
+  "version": "0.1.0",
+  "description": "Dependency-free TypeScript SDK for Punk, the adaptive runtime for production AI agents.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "bun@1.3.5",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target node --format esm && tsc -p tsconfig.build.json",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "pack:check": "npm pack --dry-run",
+    "prepack": "bun run build",
+    "prepublishOnly": "bun run build && bun run test && bun run typecheck"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PunkTechnologies/punk-sdk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PunkTechnologies/punk-sdk/issues"
+  },
+  "homepage": "https://punktechnologies.com",
+  "keywords": [
+    "ai",
+    "agents",
+    "llm",
+    "gateway",
+    "openai-compatible",
+    "anthropic",
+    "caching",
+    "tracing",
+    "observability",
+    "governance",
+    "side-effects",
+    "punk"
+  ],
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "@types/node": "^25.9.2",
+    "typescript": "^5.7.0"
+  }
+}

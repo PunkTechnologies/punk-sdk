@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun run test
+
+      - name: Build
+        run: bun run build
+
+      - name: Check npm package contents
+        run: bun run pack:check
+
+      - name: Verify packed ESM import
+        run: |
+          PACK_FILE="$(npm pack --ignore-scripts --silent)"
+          TMP_DIR="$(mktemp -d)"
+          cp "$PACK_FILE" "$TMP_DIR/"
+          cd "$TMP_DIR"
+          npm init -y >/dev/null
+          npm install "./$PACK_FILE" >/dev/null
+          node --input-type=module -e "import { Punk, PUNK_CHORUS_MODEL } from '@punk/sdk'; if (typeof Punk !== 'function' || PUNK_CHORUS_MODEL !== 'punk/chorus') process.exit(1);"
