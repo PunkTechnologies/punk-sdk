@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@punk/sdk",
+      "name": "@punktechnologies/sdk",
       "devDependencies": {
         "@types/bun": "^1.2.0",
         "@types/node": "^25.9.2",

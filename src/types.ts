@@ -1,5 +1,5 @@
 /**
- * @punk/sdk — local type contracts.
+ * @punktechnologies/sdk — local type contracts.
  *
  * These mirror the canonical definitions in `@punk/trace-schema` (the
  * dependency-free contract package every Punk service imports). They are

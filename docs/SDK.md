@@ -1,9 +1,9 @@
-# @punk/sdk API reference
+# @punktechnologies/sdk API reference
 
-The TypeScript client for the Punk gateway. Zero dependencies; works in Bun and Node 18+ with global `fetch`. For a guided tour, read [Onboarding](ONBOARDING.md).
+The TypeScript client for the Punk gateway. Zero dependencies; works in Bun and Node 18+ with global `fetch`. For a guided tour, start with the repository [README](../README.md).
 
 ```ts
-import { Punk } from "@punk/sdk";
+import { Punk } from "@punktechnologies/sdk";
 ```
 
 Common response types (`Run`, `Pattern`, `Artifact`, `SavingsSummary`, `SomSnapshot`, and related results) are exported from the package.
@@ -59,7 +59,7 @@ Errors: throws on any non-2xx (including policy blocks, which return the verdict
 Use `PUNK_CHORUS_MODEL` or `punkChorusChat()` when calling Chorus through the OpenAI-style chat wire:
 
 ```ts
-import { PUNK_CHORUS_MODEL, punkChorusChat } from "@punk/sdk";
+import { PUNK_CHORUS_MODEL, punkChorusChat } from "@punktechnologies/sdk";
 
 const r = await punk.chat(punkChorusChat({
   messages: [{ role: "user", content: "Build a source-backed answer with a receipt." }],

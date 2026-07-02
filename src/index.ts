@@ -1,5 +1,5 @@
 /**
- * @punk/sdk — developer-facing client for the Punk gateway.
+ * @punktechnologies/sdk — developer-facing client for the Punk gateway.
  *
  * Point your agent's gateway traffic at Punk, wrap your tools with
  * `traceTool`, and the runtime observes, caches, learns and (after replay +

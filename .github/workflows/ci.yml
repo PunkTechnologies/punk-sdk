@@ -38,4 +38,4 @@ jobs:
           cd "$TMP_DIR"
           npm init -y >/dev/null
           npm install "./$PACK_FILE" >/dev/null
-          node --input-type=module -e "import { Punk, PUNK_CHORUS_MODEL } from '@punk/sdk'; if (typeof Punk !== 'function' || PUNK_CHORUS_MODEL !== 'punk/chorus') process.exit(1);"
+          node --input-type=module -e "import { Punk, PUNK_CHORUS_MODEL } from '@punktechnologies/sdk'; if (typeof Punk !== 'function' || PUNK_CHORUS_MODEL !== 'punk/chorus') process.exit(1);"

@@ -1,5 +1,5 @@
 {
-  "name": "@punk/sdk",
+  "name": "@punktechnologies/sdk",
   "version": "0.1.0",
   "description": "Dependency-free TypeScript SDK for Punk, the adaptive runtime for production AI agents.",
   "license": "Apache-2.0",

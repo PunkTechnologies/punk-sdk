@@ -9,9 +9,9 @@ This repository contains the public client boundary only: SDK source, types, exa
 ## Install
 
 ```bash
-npm install @punk/sdk
+npm install @punktechnologies/sdk
 # or
-bun add @punk/sdk
+bun add @punktechnologies/sdk
 ```
 
 Set your gateway URL and API key:
@@ -62,10 +62,10 @@ The same pattern works with Anthropic SDK, Vercel AI SDK, LangChain, raw HTTP, a
 
 ## Native SDK
 
-Use `@punk/sdk` when you want client helpers for tracing tools, feedback, SOM web fetches, route/evidence reads, learning state, and MCP registry operations.
+Use `@punktechnologies/sdk` when you want client helpers for tracing tools, feedback, SOM web fetches, route/evidence reads, learning state, and MCP registry operations.
 
 ```ts
-import { Punk } from "@punk/sdk";
+import { Punk } from "@punktechnologies/sdk";
 
 const punk = new Punk({
   baseUrl: process.env.PUNK_BASE_URL,
@@ -129,7 +129,7 @@ console.log(savings.totalSavedUsd);
 Punk Chorus is selected with `model: "punk/chorus"` on the same gateway wire:
 
 ```ts
-import { Punk, punkChorusChat } from "@punk/sdk";
+import { Punk, punkChorusChat } from "@punktechnologies/sdk";
 
 const answer = await punk.chat(punkChorusChat({
   messages: [{ role: "user", content: "Answer with evidence and a receipt." }],

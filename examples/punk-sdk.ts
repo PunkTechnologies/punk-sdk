@@ -1,8 +1,8 @@
 /**
- * The native @punk/sdk, end to end:
+ * The native @punktechnologies/sdk, end to end:
  * chat → traced tool (with caching) → feedback → SOM web fetch → savings.
  *
- * Install:   npm i @punk/sdk     (or: bun add @punk/sdk)
+ * Install:   npm i @punktechnologies/sdk     (or: bun add @punktechnologies/sdk)
  * Run:       export PUNK_BASE_URL=https://api.punktechnologies.com
  *            export PUNK_API_KEY=...
  *            bun examples/punk-sdk.ts
@@ -12,7 +12,7 @@
  * semantic web fetch, and the learning/artifact APIs.
  */
 
-import { Punk } from "@punk/sdk";
+import { Punk } from "@punktechnologies/sdk";
 
 const punk = new Punk({
   baseUrl: process.env.PUNK_BASE_URL ?? "http://localhost:4100",
