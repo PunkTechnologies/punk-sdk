@@ -1,44 +1,38 @@
 /**
  * Punk + the Vercel AI SDK.
  *
- * Install:   npm i ai @ai-sdk/openai     (or: bun add ai @ai-sdk/openai)
- * Run:       export PUNK_BASE_URL=https://api.punktechnologies.com
- *            export PUNK_API_KEY=...
+ * Install:   npm i ai @ai-sdk/openai-compatible @punktechnologies/sdk
+ *            (or: bun add ai @ai-sdk/openai-compatible @punktechnologies/sdk)
+ * Run:       export PUNK_API_KEY=pk_...   # from https://app.punktechnologies.com
  *            bun examples/vercel-ai-sdk.ts
  *
- * The AI SDK's OpenAI provider accepts a custom baseURL and headers, so the
- * integration is the provider constructor — the rest of your generateText /
+ * The AI SDK's OpenAI-compatible provider accepts a custom baseURL and
+ * headers. The Punk SDK returns that config, so the rest of your generateText /
  * streamText / tool code is untouched. Streaming works: the gateway proxies
  * OpenAI-style SSE chunks through unchanged.
  */
 
-import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText } from "ai";
+import { Punk } from "@punktechnologies/sdk";
 
-const punkRoot = (process.env.PUNK_BASE_URL ?? "http://localhost:4100").replace(/\/$/, "");
+if (!process.env.PUNK_API_KEY) {
+  throw new Error("Set PUNK_API_KEY from https://app.punktechnologies.com before running this example.");
+}
 
-const punk = createOpenAI({
-  // Point the provider at the Punk gateway instead of api.openai.com.
-  // Hosted reference: https://punktechnologies.com
-  baseURL: `${punkRoot}/v1`,
-
-  // Only required when the gateway sets PUNK_API_KEY.
-  apiKey: process.env.PUNK_API_KEY ?? "punk-local",
-
-  // Punk identity headers: app groups runs into patterns; subject scopes
-  // caches per end user so answers never leak between users.
-  headers: {
-    "X-Punk-App": "examples",
-    "X-Punk-Agent": "vercel-ai-sdk-example",
-    "X-Punk-Subject": "user-1",
-  },
+const client = new Punk({
+  app: "examples",
+  agent: "vercel-ai-sdk-example",
+  subject: "user-1",
 });
 
-// Identical requests demonstrate the observe → optimize loop:
-// first call routes "live", the repeat is served from the exact cache.
+const punk = createOpenAICompatible(client.vercelOpenAICompatibleConfig());
+
+// Identical requests demonstrate the observe -> optimize loop:
+// first call routes through hosted Punk, and the repeat can use exact cache.
 for (const attempt of [1, 2]) {
   const result = await generateText({
-    model: punk("gpt-4o"),
+    model: punk("gpt-4o-mini"),
     temperature: 0,
     system: "Classify the ticket: billing, bug, or how-to. Answer with one word.",
     prompt: "The export button crashes the app.",
@@ -48,10 +42,10 @@ for (const attempt of [1, 2]) {
   const headers = result.response.headers ?? {};
   console.log(`attempt ${attempt}`);
   console.log("  answer:", result.text);
-  console.log("  route: ", headers["x-punk-route"]); // live → exact_cache
+  console.log("  route: ", headers["x-punk-route"]); // live/gated -> exact_cache
   console.log("  run:   ", headers["x-punk-run-id"]);
 }
 
-// streamText({ model: punk("gpt-4o"), ... }) works the same way — Punk
+// streamText({ model: punk("gpt-4o-mini"), ... }) works the same way — Punk
 // streams live provider chunks through, and replays cached/artifact
 // responses as a short SSE stream.

@@ -1,12 +1,75 @@
 # @punktechnologies/sdk API reference
 
-The TypeScript client for the Punk gateway. Zero dependencies; works in Bun and Node 18+ with global `fetch`. For a guided tour, start with the repository [README](../README.md).
+The TypeScript client for the Punk gateway. Zero dependencies; works in Bun and Node 18+ with global `fetch`. For a guided tour, read [Onboarding](ONBOARDING.md).
 
 ```ts
 import { Punk } from "@punktechnologies/sdk";
 ```
 
 Common response types (`Run`, `Pattern`, `Artifact`, `SavingsSummary`, `SomSnapshot`, and related results) are exported from the package.
+
+---
+
+## Install
+
+```bash
+npm install @punktechnologies/sdk
+# or
+bun add @punktechnologies/sdk
+```
+
+For a runnable starter project:
+
+```bash
+npm create @punktechnologies/punk-agent@latest my-agent
+cd my-agent
+cp .env.example .env
+# edit .env and set PUNK_API_KEY from https://punktechnologies.com/signup
+npm install
+npm run smoke
+```
+
+Use the SDK when you need tool tracing, side-effect declarations, feedback, SOM web fetches, evidence reads, or learning/artifact APIs. If you only need model traffic to pass through Punk, a gateway-only base URL change may be enough:
+
+| Existing stack | Guide |
+| --- | --- |
+| Official OpenAI SDK or OpenAI-compatible client | [OpenAI-Compatible AI Gateway](OPENAI-COMPATIBLE-AI-GATEWAY.md) |
+| OpenRouter model slugs | [OpenRouter](OPENROUTER.md) |
+| Vercel AI SDK | [Vercel AI SDK](VERCEL-AI-SDK.md) |
+| LangChain.js | [LangChain](LANGCHAIN.md) |
+| Official Anthropic SDK | [Anthropic SDK](ANTHROPIC-SDK.md) |
+| Claude Code | [Claude Code](CLAUDE-CODE.md) |
+| Tools and side effects | [Agent Observability & Tool Caching](AGENT-OBSERVABILITY-TOOL-CACHING.md) |
+
+### First-run smoke
+
+This is the SDK equivalent of the gateway curl path. It sends the identity headers, captures the route and run id, then reads the route explanation.
+
+```ts
+import { Punk } from "@punktechnologies/sdk";
+
+const punk = new Punk({
+  app: "support-app",
+  agent: "support-agent",
+  subject: "user-123"
+});
+
+const result = await punk.chat({
+  model: "gpt-4o-mini",
+  temperature: 0,
+  messages: [
+    { role: "user", content: "Classify this ticket: I was charged twice. Return JSON." }
+  ]
+});
+
+console.log({ route: result.route, runId: result.runId });
+console.log(result.content);
+
+const explanation = await punk.explain(result.runId);
+console.dir(explanation, { depth: null });
+```
+
+Run it with `PUNK_BASE_URL=https://app.punktechnologies.com` and `PUNK_API_KEY=pk_...`. The first request normally routes `live`; repeated stable requests may cache or become optimization candidates after enough evidence. For deployment readiness, call `/api/v1/readiness` with an admin key; for first-run failures, see [OpenAI-Compatible AI Gateway](OPENAI-COMPATIBLE-AI-GATEWAY.md#first-run-troubleshooting).
 
 ---
 
@@ -18,21 +81,84 @@ new Punk(opts?: PunkOptions)
 
 | Option | Type | Default | Sent as |
 | --- | --- | --- | --- |
-| `baseUrl` | `string` | `"http://localhost:4100"` | not sent as a header (trailing slashes stripped) |
-| `apiKey` | `string` | none | `Authorization: Bearer <apiKey>` on every request |
-| `app` | `string` | `"default-app"` | `X-Punk-App` on `chat` |
-| `agent` | `string` | none | `X-Punk-Agent` on `chat` |
-| `subject` | `string` | none | `X-Punk-Subject` on `chat`; `subject` field on tool-cache calls |
+| `baseUrl` | `string` | `PUNK_BASE_URL` or `"https://app.punktechnologies.com"` | not sent as a header (trailing slashes stripped) |
+| `apiKey` | `string` | `PUNK_API_KEY` | `Authorization: Bearer <apiKey>` on every request |
+| `app` | `string` | `PUNK_APP` or `"default-app"` | `X-Punk-App` on gateway calls |
+| `agent` | `string` | `PUNK_AGENT` or none | `X-Punk-Agent` on gateway calls |
+| `subject` | `string` | `PUNK_SUBJECT` or none | `X-Punk-Subject` on gateway calls; `subject` field on tool-cache calls |
 
-The client is stateless. Construct one per (app, agent, subject) identity. `apiKey` is only needed when the gateway sets `PUNK_API_KEY`.
+Explicit constructor options win over environment values. Construct one client per (app, agent, subject) identity. Hosted Punk requests require a tenant API key.
+
+### Provider config helpers
+
+These helpers return plain objects for existing provider clients; the SDK does not depend on those packages.
+
+```ts
+punk.identityHeaders();
+punk.openAIConfig();
+punk.anthropicConfig();
+punk.vercelOpenAICompatibleConfig();
+punk.vercelAIConfig(); // alias
+punk.langChainConfig();
+```
+
+```ts
+new OpenAI(punk.openAIConfig());
+new Anthropic(punk.anthropicConfig());
+
+const punkProvider = createOpenAICompatible(
+  punk.vercelOpenAICompatibleConfig({ name: "punk" })
+);
+
+const model = new ChatOpenAI({
+  model: "gpt-4o-mini",
+  ...punk.langChainConfig()
+});
+```
+
+All helpers accept `{ baseUrl, apiKey, app, agent, subject, headers }` overrides. `vercelOpenAICompatibleConfig()` also accepts `name` and `includeUsage`.
+
+### Subpath helpers
+
+These imports expose the same plain config objects while making the target stack explicit. They do not import provider packages.
+
+```ts
+import { createPunkOpenAIConfig } from "@punktechnologies/sdk/openai";
+import { createPunkAnthropicConfig } from "@punktechnologies/sdk/anthropic";
+import { createPunkVercelAIConfig } from "@punktechnologies/sdk/vercel-ai";
+import { createPunkLangChainConfig } from "@punktechnologies/sdk/langchain";
+import { createPunkOpenRouterConfig, openRouterModel } from "@punktechnologies/sdk/openrouter";
+```
+
+```ts
+new OpenAI(createPunkOpenAIConfig({ app: "support" }));
+new Anthropic(createPunkAnthropicConfig({ app: "support" }));
+
+const punkProvider = createOpenAICompatible(
+  createPunkVercelAIConfig({ app: "support", name: "punk" })
+);
+
+const model = new ChatOpenAI({
+  model: "gpt-4o-mini",
+  ...createPunkLangChainConfig({ app: "support" })
+});
+
+const openrouter = new OpenAI(createPunkOpenRouterConfig({ app: "support" }));
+await openrouter.chat.completions.create({
+  model: openRouterModel("google/gemini-2.5-flash"),
+  messages: [{ role: "user", content: "hello" }],
+});
+```
+
+OpenRouter routing is performed by the Punk gateway. The SDK helper normalizes model ids and returns OpenAI-compatible config for Punk.
 
 ---
 
-## Chat
+## Gateway Calls
 
 ### `chat(params: ChatParams): Promise<ChatResult>`
 
-`POST /v1/chat/completions` (OpenAI-compatible) with the `X-Punk-*` identity headers. Forces `stream: false`. For streaming, use any OpenAI client pointed at the gateway instead.
+`POST /v1/chat/completions` (OpenAI-compatible) with the `X-Punk-*` identity headers. Forces `stream: false`.
 
 ```ts
 interface ChatParams {
@@ -48,11 +174,66 @@ interface ChatResult {
   content: string; // choices[0].message.content, "" if absent
   runId: string;   // x-punk-run-id response header, "" if absent
   route: string;   // x-punk-route response header, "unknown" if absent
+  usage?: PunkUsage;
+  model?: string;
+  provider?: string;
+  toolCalls: ChatToolCall[];
   raw: any;        // full OpenAI-shaped response body
 }
 ```
 
 Errors: throws on any non-2xx (including policy blocks, which return the verdict in the body).
+
+Aliases: `punk.openai.chat(params)` and `punk.gateway.chat(params)`.
+
+### `streamChat(params: ChatParams): AsyncIterable<ChatStreamChunk>`
+
+`POST /v1/chat/completions` with `stream: true`. Yields parsed SSE chunks:
+
+```ts
+for await (const chunk of punk.streamChat({
+  model: "gpt-4o-mini",
+  messages: [{ role: "user", content: "Stream a reply." }]
+})) {
+  if (chunk.type === "delta") process.stdout.write(chunk.content);
+}
+```
+
+Aliases: `punk.chatStream(params)`, `punk.openai.streamChat(params)`, and `punk.gateway.streamChat(params)`.
+
+### `anthropic.messages(params: AnthropicMessageParams): Promise<AnthropicMessageResult>`
+
+`POST /v1/messages` (Anthropic-compatible) with `stream: false` and `anthropic-version: 2023-06-01`.
+
+```ts
+const r = await punk.anthropic.messages({
+  model: "claude-sonnet-4-6",
+  max_tokens: 256,
+  messages: [{ role: "user", content: "What is a deterministic artifact?" }]
+});
+
+r.content;       // text blocks joined
+r.contentBlocks; // original Anthropic content blocks
+r.runId;
+r.route;
+r.usage;
+```
+
+### `streamMessages(params: AnthropicMessageParams): AsyncIterable<AnthropicMessageStreamChunk>`
+
+`POST /v1/messages` with `stream: true`. Yields text deltas and a final `done` chunk.
+
+```ts
+for await (const chunk of punk.streamMessages({
+  model: "claude-sonnet-4-6",
+  max_tokens: 256,
+  messages: [{ role: "user", content: "Stream a haiku about caching." }]
+})) {
+  if (chunk.type === "delta") process.stdout.write(chunk.content);
+}
+```
+
+Aliases: `punk.messagesStream(params)` and `punk.anthropic.streamMessages(params)`.
 
 ### Chorus helper
 
@@ -94,18 +275,37 @@ type TracedTool<TArgs, TResult> =
   (args: TArgs, ctx?: { runId?: string }) => Promise<TResult>;
 ```
 
+Use `withRun` to avoid passing `ctx.runId` through every tool call:
+
+```ts
+const r = await punk.openai.chat({ model: "gpt-4o-mini", messages });
+
+await punk.withRun(r, async () => {
+  await lookupAccount({ accountId: "acct_42" });
+});
+```
+
 Behavior of the returned function, in order:
 
-1. Normalize the tool name, side-effect level, TTL, schema fingerprint, and optional `runId`.
-2. If a `runId` is present, trace `tool.called` and let the gateway return any policy decision for the tool call.
-3. If Punk explicitly holds the tool for approval, return the held decision without executing.
-4. If the tool is cacheable (`sideEffectLevel <= 1`, `ttlSeconds > 0`, and a subject is set), check `POST /api/v1/tool-cache/check`. On a hit, return the cached result and trace `tool.completed` with `cached: true`. Network failure degrades to a miss.
-5. For `sideEffectLevel >= 2`, trace `side_effect.planned` before execution.
-6. Execute `def.execute(args)`.
-7. Trace `tool.completed`. For `sideEffectLevel >= 2`, also trace `side_effect.executed`.
-8. For cacheable tools, store the result through `POST /api/v1/tool-cache/store`.
+1. **Cache check** (only if `sideEffectLevel <= 1` and `ttlSeconds > 0`): `POST /api/v1/tool-cache/check` with `{ toolName, subject, args }`. On a hit, returns the cached result without executing; if a `runId` was given, traces `tool.completed` with `cached: true`. Network failure degrades to a miss.
+2. **Trace `tool.called`** with `{ name, args, sideEffectLevel }`, only when `ctx.runId` or active `withRun(...)` context is available.
+3. **Trace `side_effect.planned`** with `{ toolName, level, payload }`, only for `sideEffectLevel >= 2`, before execution, so policy and evidence review can account for it.
+4. **Execute** `def.execute(args)`.
+5. **Trace `tool.completed`** with `{ name, result }`.
+6. **Cache store** (cacheable tools only): `POST /api/v1/tool-cache/store` with the result and TTL.
 
-Guarantees: without `ctx.runId` the tool executes untraced; trace and cache failures are swallowed (telemetry never breaks the tool call); errors thrown by `execute` propagate to the caller unchanged.
+Guarantees: without `ctx.runId` or active run context, the tool executes untraced; trace and cache failures are swallowed (telemetry never breaks the tool call); errors thrown by `execute` propagate to the caller unchanged. Explicit `{ runId }` has priority over `withRun`.
+
+### `withRun(run, fn)` / `currentRunId()`
+
+`withRun` accepts a run id string or any object with `runId` and makes it the active trace context for `traceTool` calls inside `fn`.
+
+```ts
+await punk.withRun(chatResult, async () => {
+  console.log(punk.currentRunId());
+  await tracedTool(args);
+});
+```
 
 ### `trace(runId: string, type: TraceEventType | string, payload: Record<string, unknown>): Promise<void>`
 
@@ -117,7 +317,7 @@ Guarantees: without `ctx.runId` the tool executes untraced; trace and cache fail
 
 ### `feedback(runId: string, rating: 1 | -1, correction?: string): Promise<void>`
 
-`POST /api/v1/runs/:id/feedback`. Positive/negative ratings send `{ type: "rating", rating }`; corrections send `{ type: "correction", correction }`. Corrections are the strongest learning signal. They count against pattern stability and artifact confidence. Throws on non-2xx.
+`POST /api/v1/runs/:id/feedback` with `{ type: "rating", rating, correction }`. Corrections are the strongest learning signal. They count against pattern stability and artifact confidence. Throws on non-2xx.
 
 ---
 
@@ -224,6 +424,19 @@ interface RunDetail {
 
 `run.routeExplanation` is the audit story: route, reason, rejected alternatives, policy verdict, cache/artifact details, estimated savings, fallback.
 
+Convenience helpers:
+
+```ts
+await punk.explain(id);          // routeExplanation or null
+await punk.savingsForRun(id);    // per-run cost/savings/token counters
+await punk.sideEffectsForRun(id);
+await punk.waitForRun(id);       // polls until completed/failed/blocked
+
+for await (const detail of punk.watchRun(id)) {
+  console.log(detail.run.status);
+}
+```
+
 ### `receipt(id: string): Promise<PunkReceipt>`
 
 `GET /api/v1/receipts/:id`. Returns the Chorus receipt for a run when one exists.
@@ -317,7 +530,7 @@ await punk.ingestPrompt("claude-code", prompt, {
 | `toolCacheStore` | swallowed |
 | `def.execute` inside a traced tool | propagates unchanged |
 
-There are no retries in the SDK; the gateway is local-first and the router fails open server-side.
+There are no retries in the SDK; requests are hosted-gateway-first and Punk's router fails open server-side.
 
 ## Properties
 

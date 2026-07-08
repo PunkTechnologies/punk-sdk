@@ -2,8 +2,7 @@
  * Punk Chorus over the OpenAI-style chat completion wire.
  *
  * Install:   npm i openai        (or: bun add openai)
- * Run:       export PUNK_BASE_URL=https://api.punktechnologies.com
- *            export PUNK_API_KEY=...
+ * Run:       export PUNK_API_KEY=pk_...  # from https://app.punktechnologies.com
  *            bun examples/chorus-openai-sdk.ts
  *
  * This example uses /v1/chat/completions because the official OpenAI SDK speaks
@@ -13,9 +12,13 @@
 
 import OpenAI from "openai";
 
-const rootURL = (process.env.PUNK_BASE_URL ?? "http://localhost:4100").replace(/\/$/, "");
-const baseURL = `${rootURL}/v1`;
-const apiKey = process.env.PUNK_API_KEY ?? "punk-local";
+if (!process.env.PUNK_API_KEY) {
+  throw new Error("Set PUNK_API_KEY from https://app.punktechnologies.com before running this example.");
+}
+
+const baseURL = process.env.PUNK_BASE_URL ?? "https://app.punktechnologies.com/v1";
+const rootURL = baseURL.replace(/\/v1\/?$/, "");
+const apiKey = process.env.PUNK_API_KEY;
 
 const client = new OpenAI({
   baseURL,

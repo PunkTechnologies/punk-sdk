@@ -14,6 +14,7 @@ import type {
   Pattern,
   PolicyVerdict,
   PromotionGateStatus,
+  RouteExplanation,
   Run,
   SavingsSummary,
   SideEffectLevel,
@@ -36,9 +37,9 @@ export type * from "./types";
 // ---------------------------------------------------------------------------
 
 export interface PunkOptions {
-  /** Gateway base URL. Default: http://localhost:4100 */
+  /** Punk hosted gateway origin. Default: https://app.punktechnologies.com */
   baseUrl?: string;
-  /** Bearer token (only needed when the gateway sets PUNK_API_KEY). */
+  /** Hosted Punk tenant API key used as the bearer token. */
   apiKey?: string;
   /** Logical application name, sent as X-Punk-App. Default: "default-app". */
   app?: string;
@@ -51,8 +52,13 @@ export interface PunkOptions {
 export const PUNK_CHORUS_MODEL = "punk/chorus" as const;
 /** @deprecated Use PUNK_CHORUS_MODEL. */
 export const PUNK_MODEL = PUNK_CHORUS_MODEL;
-const DEFAULT_BASE_URL = "http://localhost:4100";
+const DEFAULT_BASE_URL = "https://app.punktechnologies.com";
+const DEFAULT_APP = "default-app";
 const MAX_TOOL_CACHE_TTL_SECONDS = 24 * 60 * 60;
+const MAX_TOOL_CACHE_DIMENSION_CHARS = 120;
+const MAX_IDENTITY_HEADER_CHARS = 120;
+const DEFAULT_WAIT_POLL_INTERVAL_MS = 250;
+const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 
 export type PunkLatencyMode =
   | "fast"
@@ -382,6 +388,16 @@ function requireOkResult(value: unknown, method: string, path: string): { ok: tr
   return { ok: true };
 }
 
+function requireToolCacheCheckResult(value: unknown, method: string, path: string): { hit: boolean; result?: unknown } {
+  if (!isRecord(value)) throw malformedApiResponse(method, path, "missing response object");
+  if (value.hit === false) return { hit: false };
+  if (value.hit !== true) throw malformedApiResponse(method, path, "hit must be boolean");
+  if (!Object.prototype.hasOwnProperty.call(value, "result") || value.result === undefined) {
+    throw malformedApiResponse(method, path, "hit result is missing");
+  }
+  return { hit: true, result: value.result };
+}
+
 function requireNonNegativeIntegerProperty(
   value: Record<string, unknown>,
   key: string,
@@ -475,6 +491,8 @@ function requireSavingsSummary(value: unknown, method: string, path: string): Sa
 }
 
 const RUN_STATUSES = new Set(["running", "completed", "failed", "blocked"]);
+const PATTERN_STATES = new Set(["observed", "candidate", "watchlisted", "synthesizing", "replay_tested", "shadowing", "promoted", "negative", "retired"]);
+const TASK_CLASSES = new Set(["deterministic", "schema_deterministic", "semantic", "preference", "open_ended", "high_risk"]);
 const ARTIFACT_STATES = new Set(["candidate", "replay_failed", "replay_passed", "shadowing", "shadow_failed", "approved", "promoted", "canary", "stable", "degraded", "quarantined", "retired"]);
 const ARTIFACT_TYPES = new Set(["static_response", "template", "deterministic_transform", "ruleset_classifier", "tool_plan", "web_extraction", "hybrid"]);
 
@@ -522,6 +540,34 @@ function requireSideEffectRecord(value: unknown, method: string, path: string, l
   if (level > 4) throw malformedApiResponse(method, path, `${label}.level must be between 0 and 4`);
   requireFiniteNonNegativeNumberProperty(value, "createdAt", method, path, `${label}.createdAt`);
   return value as unknown as SideEffectRecord;
+}
+
+function requirePatternRecord(value: unknown, method: string, path: string, label = "pattern"): Pattern {
+  if (!isRecord(value)) throw malformedApiResponse(method, path, `missing ${label} object`);
+  for (const key of ["id", "tenantId", "appId", "name", "state", "fingerprint", "taskClass"] as const) {
+    requireNonEmptyStringProperty(value, key, method, path, `${label}.${key}`);
+  }
+  if (!PATTERN_STATES.has(String(value.state))) {
+    throw malformedApiResponse(method, path, `${label}.state is not a known pattern state`);
+  }
+  if (!TASK_CLASSES.has(String(value.taskClass))) {
+    throw malformedApiResponse(method, path, `${label}.taskClass is not a known task class`);
+  }
+  const riskLevel = requireNonNegativeIntegerProperty(value, "riskLevel", method, path, `${label}.riskLevel`);
+  if (riskLevel > 4) throw malformedApiResponse(method, path, `${label}.riskLevel must be between 0 and 4`);
+  for (const key of ["runCount"] as const) {
+    requireNonNegativeIntegerProperty(value, key, method, path, `${label}.${key}`);
+  }
+  for (const key of ["totalCostUsd", "avgCostUsd", "avgLatencyMs", "stabilityScore", "optimizableScore", "createdAt", "updatedAt"] as const) {
+    requireFiniteNonNegativeNumberProperty(value, key, method, path, `${label}.${key}`);
+  }
+  for (const key of ["stabilityScore", "optimizableScore"] as const) {
+    if ((value[key] as number) > 1) throw malformedApiResponse(method, path, `${label}.${key} must be between 0 and 1`);
+  }
+  if (!Array.isArray(value.exampleRunIds) || value.exampleRunIds.some((id) => typeof id !== "string" || id.length === 0)) {
+    throw malformedApiResponse(method, path, `${label}.exampleRunIds must be a string array`);
+  }
+  return value as unknown as Pattern;
 }
 
 function requireRunDetailResult(value: unknown, method: string, path: string): RunDetail {
@@ -624,12 +670,35 @@ function requireEvidencePacketResult(value: unknown, method: string, path: strin
 
 function requireLearningReport(value: unknown, method: string, path: string): LearningReport {
   if (!isRecord(value)) throw malformedApiResponse(method, path, "missing response object");
-  requireNonNegativeIntegerProperty(value, "artifactsSynthesized", method, path);
-  if (!Array.isArray(value.promotionsEligible)) {
-    throw malformedApiResponse(method, path, "missing promotionsEligible array");
+  requireFiniteNonNegativeNumberProperty(value, "ranAt", method, path);
+  requireNonEmptyStringProperty(value, "tenantId", method, path);
+  for (const key of [
+    "patternsDiscovered",
+    "patternsCandidate",
+    "artifactsSynthesized",
+    "replaysRun",
+    "artifactsPassedReplay",
+    "artifactsFailedReplay",
+  ] as const) {
+    requireNonNegativeIntegerProperty(value, key, method, path);
   }
-  if (!Array.isArray(value.autoPromoted)) {
-    throw malformedApiResponse(method, path, "missing autoPromoted array");
+  for (const key of ["promotionsEligible", "autoPromoted", "degraded", "quarantined", "notes"] as const) {
+    if (!Array.isArray(value[key]) || value[key].some((entry) => typeof entry !== "string")) {
+      throw malformedApiResponse(method, path, `${key} must be a string array`);
+    }
+  }
+  if (!Array.isArray(value.synthesisReports) || value.synthesisReports.some((entry) => !isRecord(entry))) {
+    throw malformedApiResponse(method, path, "synthesisReports must be an object array");
+  }
+  if (!Array.isArray(value.canaryAdvanced) || value.canaryAdvanced.some((entry) => {
+    if (!isRecord(entry)) return true;
+    if (typeof entry.artifactId !== "string" || entry.artifactId.length === 0) return true;
+    return entry.rung !== "stable" && (typeof entry.rung !== "number" || !Number.isSafeInteger(entry.rung) || entry.rung < 0);
+  })) {
+    throw malformedApiResponse(method, path, "canaryAdvanced must be an artifact/rung array");
+  }
+  if (!Array.isArray(value.topOpportunities) || value.topOpportunities.some((entry) => !isRecord(entry))) {
+    throw malformedApiResponse(method, path, "topOpportunities must be an object array");
   }
   return value as unknown as LearningReport;
 }
@@ -684,9 +753,37 @@ function cleanPathId(label: string, value: string): string {
   return trimmed;
 }
 
+function readEnv(name: string): string | undefined {
+  const env = (globalThis as any)?.process?.env;
+  if (!env || typeof env !== "object") return undefined;
+  const value = env[name];
+  return typeof value === "string" ? value : undefined;
+}
+
+function optionOrEnv<K extends keyof PunkOptions>(
+  opts: PunkOptions,
+  key: K,
+  envName: string,
+): PunkOptions[K] | string | undefined {
+  return Object.prototype.hasOwnProperty.call(opts, key) ? opts[key] : readEnv(envName);
+}
+
 function normalizeBaseUrl(value: string | undefined): string {
   const trimmed = typeof value === "string" ? value.trim() : "";
-  return (trimmed || DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const raw = trimmed || DEFAULT_BASE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("Punk SDK requires baseUrl to be an absolute http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Punk SDK requires baseUrl to use http or https");
+  }
+  if (parsed.pathname === "/v1" || parsed.pathname === "/v1/") {
+    parsed.pathname = "/";
+  }
+  return parsed.href.replace(/\/+$/, "");
 }
 
 function firstChatMessage(raw: unknown, method: string, path: string): unknown {
@@ -730,6 +827,170 @@ function chatMessageText(message: any): string {
     return message.refusal;
   }
   return chatMessageContentToString(message?.content);
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function normalizeOpenAIUsage(raw: any): PunkUsage | undefined {
+  if (!isRecord(raw?.usage)) return undefined;
+  const usage = raw.usage as Record<string, unknown>;
+  const normalized: PunkUsage = { raw: raw.usage };
+  const inputTokens = finiteNumber(usage.prompt_tokens ?? usage.input_tokens);
+  const outputTokens = finiteNumber(usage.completion_tokens ?? usage.output_tokens);
+  const totalTokens = finiteNumber(usage.total_tokens);
+  if (inputTokens !== undefined) normalized.inputTokens = inputTokens;
+  if (outputTokens !== undefined) normalized.outputTokens = outputTokens;
+  if (totalTokens !== undefined) normalized.totalTokens = totalTokens;
+  if (normalized.totalTokens === undefined && inputTokens !== undefined && outputTokens !== undefined) {
+    normalized.totalTokens = inputTokens + outputTokens;
+  }
+  return normalized;
+}
+
+function normalizeAnthropicUsage(raw: any): PunkUsage | undefined {
+  if (!isRecord(raw?.usage)) return undefined;
+  const usage = raw.usage as Record<string, unknown>;
+  const normalized: PunkUsage = { raw: raw.usage };
+  const inputTokens = finiteNumber(usage.input_tokens);
+  const outputTokens = finiteNumber(usage.output_tokens);
+  if (inputTokens !== undefined) normalized.inputTokens = inputTokens;
+  if (outputTokens !== undefined) normalized.outputTokens = outputTokens;
+  if (inputTokens !== undefined && outputTokens !== undefined) normalized.totalTokens = inputTokens + outputTokens;
+  return normalized;
+}
+
+function normalizeModel(raw: any): string | undefined {
+  return typeof raw?.model === "string" && raw.model.length > 0 ? raw.model : undefined;
+}
+
+function normalizeProvider(raw: any): string | undefined {
+  for (const key of ["provider", "providerName", "provider_name"] as const) {
+    if (typeof raw?.[key] === "string" && raw[key].length > 0) return raw[key];
+  }
+  return undefined;
+}
+
+function anthropicTextFromContent(value: unknown, method: string, path: string): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) {
+    throw malformedApiResponse(method, path, "content must be a string or content block array");
+  }
+  return value
+    .map((part: any) => {
+      if (typeof part === "string") return part;
+      if (part?.type === "text" && typeof part.text === "string") return part.text;
+      return "";
+    })
+    .join("");
+}
+
+function anthropicMessageText(raw: unknown, method: string, path: string): string {
+  if (!isRecord(raw)) throw malformedApiResponse(method, path, "missing response object");
+  if (!Object.prototype.hasOwnProperty.call(raw, "content")) {
+    throw malformedApiResponse(method, path, "missing content");
+  }
+  return anthropicTextFromContent(raw.content, method, path);
+}
+
+function anthropicContentBlocks(raw: unknown, method: string, path: string): AnthropicContentBlock[] {
+  if (!isRecord(raw)) throw malformedApiResponse(method, path, "missing response object");
+  const content = raw.content;
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  if (!Array.isArray(content)) throw malformedApiResponse(method, path, "content must be a string or content block array");
+  return content.filter(isRecord) as AnthropicContentBlock[];
+}
+
+interface SseFrame {
+  event?: string;
+  data: string;
+}
+
+function parseSseFrame(frame: string): SseFrame | null {
+  const data: string[] = [];
+  let event: string | undefined;
+  for (const line of frame.split(/\r?\n/)) {
+    if (line.length === 0 || line.startsWith(":")) continue;
+    if (line.startsWith("event:")) {
+      event = line.slice("event:".length).trim();
+      continue;
+    }
+    if (line.startsWith("data:")) {
+      const value = line.slice("data:".length);
+      data.push(value.startsWith(" ") ? value.slice(1) : value);
+    }
+  }
+  if (data.length === 0) return null;
+  return { event, data: data.join("\n") };
+}
+
+async function* sseFrames(
+  res: Response,
+  method: string,
+  path: string,
+): AsyncGenerator<SseFrame> {
+  if (!res.body) {
+    throw new Error(`Punk API ${method} ${path} returned an empty stream`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      let boundary = buffer.search(/\r?\n\r?\n/);
+      while (boundary >= 0) {
+        const frameText = buffer.slice(0, boundary);
+        const match = buffer.slice(boundary).match(/^\r?\n\r?\n/);
+        buffer = buffer.slice(boundary + (match?.[0].length ?? 2));
+        const frame = parseSseFrame(frameText);
+        if (frame) yield frame;
+        boundary = buffer.search(/\r?\n\r?\n/);
+      }
+      if (done) break;
+    }
+    const tail = parseSseFrame(buffer.trim());
+    if (tail) yield tail;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function parseSseJson(frame: SseFrame, method: string, path: string): any {
+  try {
+    return JSON.parse(frame.data);
+  } catch {
+    throw malformedApiResponse(method, path, "stream data was not JSON");
+  }
+}
+
+function streamDeltaText(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("");
+  }
+  return "";
+}
+
+function isTerminalRunStatus(status: Run["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "blocked";
+}
+
+function checkedDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error("Punk wait aborted"));
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(resolve, ms);
+    const onAbort = () => {
+      clearTimeout(timeout);
+      reject(new Error("Punk wait aborted"));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 const TOOL_LEVEL_4 = new Set([
@@ -789,8 +1050,14 @@ function classifySdkToolSideEffect(toolName: string, declared: unknown): SideEff
 }
 
 function normalizeTtlSeconds(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) return undefined;
-  return Math.min(value, MAX_TOOL_CACHE_TTL_SECONDS);
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new Error("Punk traceTool requires 'ttlSeconds' to be a positive integer when provided");
+  }
+  if (value > MAX_TOOL_CACHE_TTL_SECONDS) {
+    throw new Error(`Punk traceTool requires 'ttlSeconds' to be ${MAX_TOOL_CACHE_TTL_SECONDS} or fewer`);
+  }
+  return value;
 }
 
 function cleanIdentityValue(value: string | undefined): string | undefined {
@@ -799,11 +1066,98 @@ function cleanIdentityValue(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function cleanHeaderIdentityValue(label: string, value: string | undefined): string | undefined {
+  const trimmed = cleanIdentityValue(value);
+  if (trimmed === undefined) return undefined;
+  if (trimmed.length > MAX_IDENTITY_HEADER_CHARS) {
+    throw new Error(`Punk SDK requires '${label}' to be ${MAX_IDENTITY_HEADER_CHARS} characters or fewer`);
+  }
+  return trimmed;
+}
+
+function requireCleanChatToolName(value: unknown, index: number): string {
+  if (typeof value !== "string") {
+    throw new Error(`Punk chat tool declarations require tools[${index}].function.name to be a string`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error(`Punk chat tool declarations require tools[${index}].function.name to be non-empty`);
+  }
+  if (trimmed !== value) {
+    throw new Error(`Punk chat tool declarations require tools[${index}].function.name to be trimmed`);
+  }
+  if (trimmed.length > MAX_IDENTITY_HEADER_CHARS) {
+    throw new Error(`Punk chat tool declarations require tools[${index}].function.name to be ${MAX_IDENTITY_HEADER_CHARS} characters or fewer`);
+  }
+  return trimmed;
+}
+
+function normalizeChatToolTtlSeconds(value: unknown, index: number): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new Error(`Punk chat tool declarations require tools[${index}].function.ttlSeconds to be a positive integer when provided`);
+  }
+  if (value > MAX_TOOL_CACHE_TTL_SECONDS) {
+    throw new Error(`Punk chat tool declarations require tools[${index}].function.ttlSeconds to be ${MAX_TOOL_CACHE_TTL_SECONDS} or fewer`);
+  }
+  return value;
+}
+
+function normalizeChatToolSideEffectLevel(value: unknown, index: number): SideEffectLevel | undefined {
+  if (value === undefined) return undefined;
+  const level = normalizeSideEffectLevelValue(value);
+  if (level === undefined) {
+    throw new Error(`Punk chat tool declarations require tools[${index}].function.sideEffectLevel to be an integer from 0 to 4 when provided`);
+  }
+  return level;
+}
+
+function normalizeChatTools(tools: ChatParams["tools"]): ChatParams["tools"] {
+  if (tools === undefined) return undefined;
+  if (!Array.isArray(tools)) {
+    throw new Error("Punk chat tool declarations require 'tools' to be an array when provided");
+  }
+  const seen = new Set<string>();
+  return tools.map((tool, index) => {
+    if (!isRecord(tool)) {
+      throw new Error(`Punk chat tool declarations require tools[${index}] to be an object`);
+    }
+    if (tool.type !== undefined && tool.type !== "function") {
+      throw new Error(`Punk chat tool declarations require tools[${index}].type to be 'function' when provided`);
+    }
+    const fn = isRecord(tool.function) ? tool.function : tool;
+    const name = requireCleanChatToolName(fn.name, index);
+    if (seen.has(name)) {
+      throw new Error(`Punk chat tool declarations require unique tool names; '${name}' is duplicated`);
+    }
+    seen.add(name);
+    if (fn.parameters !== undefined && !isRecord(fn.parameters)) {
+      throw new Error(`Punk chat tool declarations require tools[${index}].function.parameters to be an object when provided`);
+    }
+
+    const declaredSideEffectLevel = normalizeChatToolSideEffectLevel(fn.sideEffectLevel ?? tool.sideEffectLevel, index);
+    const sideEffectLevel = classifySdkToolSideEffect(name, declaredSideEffectLevel);
+    const ttlSeconds = normalizeChatToolTtlSeconds(fn.ttlSeconds ?? tool.ttlSeconds, index);
+    const normalizedFunction: NonNullable<ChatTool["function"]> = { ...fn, name };
+    normalizedFunction.sideEffectLevel = sideEffectLevel;
+    if (ttlSeconds !== undefined) normalizedFunction.ttlSeconds = ttlSeconds;
+    const normalized: ChatTool = { ...tool, type: "function", function: normalizedFunction };
+    if (tool.sideEffectLevel !== undefined) normalized.sideEffectLevel = sideEffectLevel;
+    if (ttlSeconds !== undefined && tool.ttlSeconds !== undefined) normalized.ttlSeconds = ttlSeconds;
+    return normalized;
+  });
+}
+
+function normalizeChatParams(params: ChatParams): ChatParams {
+  const tools = normalizeChatTools(params.tools);
+  return tools === undefined ? params : { ...params, tools };
+}
+
 function cleanOptionalCacheDimension(label: string, value: string | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed !== value || trimmed.length > 120) {
-    throw new Error(`Punk traceTool requires '${label}' to be a non-empty trimmed string 120 characters or fewer`);
+  if (trimmed.length === 0 || trimmed !== value || trimmed.length > MAX_TOOL_CACHE_DIMENSION_CHARS) {
+    throw new Error(`Punk traceTool requires '${label}' to be a non-empty trimmed string ${MAX_TOOL_CACHE_DIMENSION_CHARS} characters or fewer`);
   }
   return trimmed;
 }
@@ -815,6 +1169,9 @@ function requireCleanToolName(value: unknown): string {
   const trimmed = value.trim();
   if (!trimmed) {
     throw new Error("Punk traceTool requires a non-empty tool name");
+  }
+  if (trimmed.length > MAX_TOOL_CACHE_DIMENSION_CHARS) {
+    throw new Error(`Punk traceTool requires a tool name ${MAX_TOOL_CACHE_DIMENSION_CHARS} characters or fewer`);
   }
   return trimmed;
 }
@@ -850,6 +1207,143 @@ export interface ChatResult {
   runId: string;
   route: string;
   raw: any;
+  usage?: PunkUsage;
+  model?: string;
+  provider?: string;
+}
+
+export interface PunkUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  raw: unknown;
+}
+
+export interface AnthropicContentBlock {
+  type: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+export interface AnthropicMessageParams extends PunkChorusOptions {
+  model: string;
+  max_tokens: number;
+  messages: Array<{
+    role: "user" | "assistant" | (string & {});
+    content: string | AnthropicContentBlock[];
+  }>;
+  system?: string | AnthropicContentBlock[];
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  stop_sequences?: string[];
+  tools?: unknown[];
+  tool_choice?: unknown;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AnthropicMessageResult {
+  content: string;
+  contentBlocks: AnthropicContentBlock[];
+  runId: string;
+  route: string;
+  raw: any;
+  usage?: PunkUsage;
+  model?: string;
+  provider?: string;
+  stopReason?: string;
+}
+
+export interface ChatStreamChunk {
+  type: "delta" | "done";
+  content: string;
+  toolCalls: ChatToolCall[];
+  runId: string;
+  route: string;
+  raw?: any;
+  usage?: PunkUsage;
+  model?: string;
+  provider?: string;
+}
+
+export interface AnthropicMessageStreamChunk {
+  type: "delta" | "done";
+  content: string;
+  runId: string;
+  route: string;
+  event?: string;
+  raw?: any;
+  usage?: PunkUsage;
+  model?: string;
+  provider?: string;
+}
+
+export interface PunkIdentityHeadersOptions {
+  /** Include Authorization when this client has an API key. Default: true. */
+  includeAuthorization?: boolean;
+  /** Include Content-Type: application/json. Default: false. */
+  includeContentType?: boolean;
+  /** Override the X-Punk-App value for this config object. */
+  app?: string;
+  /** Override the X-Punk-Agent value for this config object. */
+  agent?: string;
+  /** Override the X-Punk-Subject value for this config object. */
+  subject?: string;
+  /** Extra headers to merge last. Blank values are ignored. */
+  headers?: Record<string, string | undefined>;
+}
+
+export interface PunkClientConfigOptions extends PunkIdentityHeadersOptions {
+  baseUrl?: string;
+  apiKey?: string;
+  name?: string;
+  includeUsage?: boolean;
+}
+
+export interface PunkOpenAIConfig {
+  baseURL: string;
+  apiKey: string;
+  defaultHeaders: Record<string, string>;
+}
+
+export interface PunkAnthropicConfig {
+  baseURL: string;
+  authToken: string;
+  defaultHeaders: Record<string, string>;
+}
+
+export interface PunkVercelOpenAICompatibleConfig {
+  name: string;
+  baseURL: string;
+  apiKey: string;
+  headers: Record<string, string>;
+  includeUsage: boolean;
+}
+
+export interface PunkLangChainConfig {
+  apiKey: string;
+  configuration: {
+    baseURL: string;
+    defaultHeaders: Record<string, string>;
+  };
+}
+
+export interface RunSavings {
+  runId: string;
+  route?: string;
+  status: Run["status"];
+  costUsd: number;
+  savedUsd: number;
+  ghostSavedUsd: number;
+  latencyMs: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface RunWaitOptions {
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface PunkReceipt {
@@ -970,19 +1464,127 @@ export class Punk {
   readonly agent?: string;
   readonly subject?: string;
   private readonly apiKey?: string;
+  private readonly runStack: string[] = [];
 
   constructor(opts: PunkOptions = {}) {
-    this.baseUrl = normalizeBaseUrl(opts.baseUrl);
-    this.apiKey = cleanIdentityValue(opts.apiKey);
-    this.app = cleanIdentityValue(opts.app) ?? "default-app";
-    this.agent = cleanIdentityValue(opts.agent);
-    this.subject = cleanIdentityValue(opts.subject);
+    this.baseUrl = normalizeBaseUrl(optionOrEnv(opts, "baseUrl", "PUNK_BASE_URL"));
+    this.apiKey = cleanIdentityValue(optionOrEnv(opts, "apiKey", "PUNK_API_KEY"));
+    this.app = cleanHeaderIdentityValue("app", optionOrEnv(opts, "app", "PUNK_APP")) ?? DEFAULT_APP;
+    this.agent = cleanHeaderIdentityValue("agent", optionOrEnv(opts, "agent", "PUNK_AGENT"));
+    this.subject = cleanHeaderIdentityValue("subject", optionOrEnv(opts, "subject", "PUNK_SUBJECT"));
+  }
+
+  readonly gateway = {
+    chat: (params: ChatParams): Promise<ChatResult> => this.chat(params),
+    streamChat: (params: ChatParams): AsyncIterable<ChatStreamChunk> => this.streamChat(params),
+    stream: (params: ChatParams): AsyncIterable<ChatStreamChunk> => this.chatStream(params),
+  };
+
+  readonly openai = {
+    chat: (params: ChatParams): Promise<ChatResult> => this.chat(params),
+    streamChat: (params: ChatParams): AsyncIterable<ChatStreamChunk> => this.streamChat(params),
+    stream: (params: ChatParams): AsyncIterable<ChatStreamChunk> => this.chatStream(params),
+    config: (opts?: PunkClientConfigOptions): PunkOpenAIConfig => this.openAIConfig(opts),
+  };
+
+  readonly anthropic = {
+    messages: (params: AnthropicMessageParams): Promise<AnthropicMessageResult> =>
+      this.messages(params),
+    streamMessages: (params: AnthropicMessageParams): AsyncIterable<AnthropicMessageStreamChunk> =>
+      this.streamMessages(params),
+    stream: (params: AnthropicMessageParams): AsyncIterable<AnthropicMessageStreamChunk> =>
+      this.messagesStream(params),
+    config: (opts?: PunkClientConfigOptions): PunkAnthropicConfig => this.anthropicConfig(opts),
+  };
+
+  identityHeaders(opts: PunkIdentityHeadersOptions = {}): Record<string, string> {
+    const includeAuthorization = opts.includeAuthorization !== false;
+    const headers: Record<string, string> = {};
+    if (opts.includeContentType === true) headers["Content-Type"] = "application/json";
+    if (includeAuthorization && this.apiKey) headers["Authorization"] = `Bearer ${this.apiKey}`;
+    const app = cleanHeaderIdentityValue("app", opts.app) ?? this.app;
+    const agent = cleanHeaderIdentityValue("agent", opts.agent) ?? this.agent;
+    const subject = cleanHeaderIdentityValue("subject", opts.subject) ?? this.subject;
+    headers["X-Punk-App"] = app;
+    if (agent) headers["X-Punk-Agent"] = agent;
+    if (subject) headers["X-Punk-Subject"] = subject;
+    if (opts.headers) {
+      for (const [key, value] of Object.entries(opts.headers)) {
+        if (typeof value === "string" && value.trim().length > 0) headers[key] = value;
+      }
+    }
+    return headers;
+  }
+
+  openAIConfig(opts: PunkClientConfigOptions = {}): PunkOpenAIConfig {
+    const baseUrl = normalizeBaseUrl(opts.baseUrl ?? this.baseUrl);
+    const apiKey = cleanIdentityValue(opts.apiKey) ?? this.apiKey ?? "punk-local";
+    return {
+      baseURL: `${baseUrl}/v1`,
+      apiKey,
+      defaultHeaders: this.identityHeaders({ ...opts, includeAuthorization: false }),
+    };
+  }
+
+  anthropicConfig(opts: PunkClientConfigOptions = {}): PunkAnthropicConfig {
+    const baseUrl = normalizeBaseUrl(opts.baseUrl ?? this.baseUrl);
+    const authToken = cleanIdentityValue(opts.apiKey) ?? this.apiKey ?? "punk-local";
+    return {
+      baseURL: baseUrl,
+      authToken,
+      defaultHeaders: this.identityHeaders({ ...opts, includeAuthorization: true }),
+    };
+  }
+
+  vercelAIConfig(opts: PunkClientConfigOptions = {}): PunkVercelOpenAICompatibleConfig {
+    return this.vercelOpenAICompatibleConfig(opts);
+  }
+
+  vercelOpenAICompatibleConfig(opts: PunkClientConfigOptions = {}): PunkVercelOpenAICompatibleConfig {
+    const baseUrl = normalizeBaseUrl(opts.baseUrl ?? this.baseUrl);
+    return {
+      name: cleanIdentityValue(opts.name) ?? "punk",
+      baseURL: `${baseUrl}/v1`,
+      apiKey: cleanIdentityValue(opts.apiKey) ?? this.apiKey ?? "punk-local",
+      headers: this.identityHeaders({ ...opts, includeAuthorization: false }),
+      includeUsage: opts.includeUsage ?? true,
+    };
+  }
+
+  langChainConfig(opts: PunkClientConfigOptions = {}): PunkLangChainConfig {
+    const baseUrl = normalizeBaseUrl(opts.baseUrl ?? this.baseUrl);
+    return {
+      apiKey: cleanIdentityValue(opts.apiKey) ?? this.apiKey ?? "punk-local",
+      configuration: {
+        baseURL: `${baseUrl}/v1`,
+        defaultHeaders: this.identityHeaders({ ...opts, includeAuthorization: false }),
+      },
+    };
+  }
+
+  currentRunId(): string | undefined {
+    return this.runStack.at(-1);
+  }
+
+  async withRun<T>(
+    run: string | { runId?: string | null | undefined },
+    fn: () => T | Promise<T>,
+  ): Promise<Awaited<T>> {
+    const rawRunId = typeof run === "string" ? run : run.runId;
+    const id = cleanPathId("run id", rawRunId ?? "");
+    this.runStack.push(id);
+    try {
+      return await fn();
+    } finally {
+      this.runStack.pop();
+    }
   }
 
   // -- chat -----------------------------------------------------------------
 
   /** Send an OpenAI-compatible chat completion through the gateway. */
   async chat(params: ChatParams): Promise<ChatResult> {
+    const normalizedParams = normalizeChatParams(params);
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}/v1/chat/completions`, {
@@ -992,7 +1594,7 @@ export class Punk {
           "X-Punk-Agent": this.agent,
           "X-Punk-Subject": this.subject,
         }),
-        body: JSON.stringify({ ...params, stream: false }),
+        body: JSON.stringify({ ...normalizedParams, stream: false }),
       });
     } catch (err) {
       throw this.toTransportError("POST", "/v1/chat/completions", err);
@@ -1008,7 +1610,163 @@ export class Punk {
       runId: res.headers.get("x-punk-run-id") ?? "",
       route: res.headers.get("x-punk-route") ?? "unknown",
       raw,
+      usage: normalizeOpenAIUsage(raw),
+      model: normalizeModel(raw),
+      provider: normalizeProvider(raw),
     };
+  }
+
+  /** Stream an OpenAI-compatible chat completion through the gateway. */
+  streamChat(params: ChatParams): AsyncIterable<ChatStreamChunk> {
+    return this.chatStream(params);
+  }
+
+  /** Stream an OpenAI-compatible chat completion through the gateway. */
+  async *chatStream(params: ChatParams): AsyncIterable<ChatStreamChunk> {
+    const method = "POST";
+    const path = "/v1/chat/completions";
+    const normalizedParams = normalizeChatParams(params);
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers: this.headers({
+          "X-Punk-App": this.app,
+          "X-Punk-Agent": this.agent,
+          "X-Punk-Subject": this.subject,
+        }),
+        body: JSON.stringify({ ...normalizedParams, stream: true }),
+      });
+    } catch (err) {
+      throw this.toTransportError(method, path, err);
+    }
+    if (!res.ok) throw this.toError(method, path, res, await res.text());
+    const runId = res.headers.get("x-punk-run-id") ?? "";
+    const route = res.headers.get("x-punk-route") ?? "unknown";
+    for await (const frame of sseFrames(res, method, path)) {
+      if (frame.data === "[DONE]") {
+        yield { type: "done", content: "", toolCalls: [], runId, route };
+        return;
+      }
+      const raw = parseSseJson(frame, method, path);
+      this.assertStreamFrameOk(method, path, frame, raw);
+      const choice = Array.isArray(raw?.choices) ? raw.choices[0] : undefined;
+      const delta = isRecord(choice?.delta) ? choice.delta as Record<string, unknown> : {};
+      yield {
+        type: "delta",
+        content: streamDeltaText(delta.content),
+        toolCalls: normalizeChatToolCalls(delta.tool_calls),
+        runId,
+        route,
+        raw,
+        usage: normalizeOpenAIUsage(raw),
+        model: normalizeModel(raw),
+        provider: normalizeProvider(raw),
+      };
+    }
+    yield { type: "done", content: "", toolCalls: [], runId, route };
+  }
+
+  /** Send an Anthropic-compatible Messages request through the gateway. */
+  async messages(params: AnthropicMessageParams): Promise<AnthropicMessageResult> {
+    const method = "POST";
+    const path = "/v1/messages";
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers: this.headers({
+          "anthropic-version": "2023-06-01",
+          "X-Punk-App": this.app,
+          "X-Punk-Agent": this.agent,
+          "X-Punk-Subject": this.subject,
+        }),
+        body: JSON.stringify({ ...params, stream: false }),
+      });
+    } catch (err) {
+      throw this.toTransportError(method, path, err);
+    }
+    const raw = await this.parseJsonResponse<any>(method, path, res);
+    return {
+      content: anthropicMessageText(raw, method, path),
+      contentBlocks: anthropicContentBlocks(raw, method, path),
+      runId: res.headers.get("x-punk-run-id") ?? "",
+      route: res.headers.get("x-punk-route") ?? "unknown",
+      raw,
+      usage: normalizeAnthropicUsage(raw),
+      model: normalizeModel(raw),
+      provider: normalizeProvider(raw),
+      stopReason: typeof raw?.stop_reason === "string" ? raw.stop_reason : undefined,
+    };
+  }
+
+  /** Stream an Anthropic-compatible Messages request through the gateway. */
+  streamMessages(params: AnthropicMessageParams): AsyncIterable<AnthropicMessageStreamChunk> {
+    return this.messagesStream(params);
+  }
+
+  /** Stream an Anthropic-compatible Messages request through the gateway. */
+  async *messagesStream(params: AnthropicMessageParams): AsyncIterable<AnthropicMessageStreamChunk> {
+    const method = "POST";
+    const path = "/v1/messages";
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers: this.headers({
+          "anthropic-version": "2023-06-01",
+          "X-Punk-App": this.app,
+          "X-Punk-Agent": this.agent,
+          "X-Punk-Subject": this.subject,
+        }),
+        body: JSON.stringify({ ...params, stream: true }),
+      });
+    } catch (err) {
+      throw this.toTransportError(method, path, err);
+    }
+    if (!res.ok) throw this.toError(method, path, res, await res.text());
+    const runId = res.headers.get("x-punk-run-id") ?? "";
+    const route = res.headers.get("x-punk-route") ?? "unknown";
+    let model: string | undefined;
+    let usage: PunkUsage | undefined;
+    for await (const frame of sseFrames(res, method, path)) {
+      const raw = parseSseJson(frame, method, path);
+      this.assertStreamFrameOk(method, path, frame, raw);
+      if (typeof raw?.message?.model === "string") model = raw.message.model;
+      const messageUsage = normalizeAnthropicUsage(raw.message);
+      if (messageUsage) usage = messageUsage;
+      if (isRecord(raw?.usage)) {
+        usage = normalizeAnthropicUsage({ usage: { ...(usage?.raw as Record<string, unknown> | undefined), ...raw.usage } });
+      }
+      if (raw?.type === "content_block_delta") {
+        yield {
+          type: "delta",
+          content: typeof raw?.delta?.text === "string" ? raw.delta.text : "",
+          runId,
+          route,
+          event: frame.event,
+          raw,
+          usage,
+          model,
+          provider: normalizeProvider(raw),
+        };
+      }
+      if (raw?.type === "message_stop") {
+        yield {
+          type: "done",
+          content: "",
+          runId,
+          route,
+          event: frame.event,
+          raw,
+          usage,
+          model,
+          provider: normalizeProvider(raw),
+        };
+        return;
+      }
+    }
+    yield { type: "done", content: "", runId, route, usage, model };
   }
 
   // -- tool tracing ---------------------------------------------------------
@@ -1016,8 +1774,9 @@ export class Punk {
   /**
    * Wrap a tool so every invocation is traced into the run it belongs to, and
    * explicitly declared read-only results (level <= 1 with a TTL) flow
-   * through the tool-result cache. Tracing requires `ctx.runId`; without it
-   * the tool still executes, silently untraced and uncached.
+   * through the tool-result cache. Tracing uses `ctx.runId` first, then an
+   * active `withRun` id; without either the tool still executes, silently
+   * untraced and uncached.
    */
   traceTool<TArgs, TResult>(
     def: ToolDefinition<TArgs, TResult>,
@@ -1028,7 +1787,7 @@ export class Punk {
     const schemaFp = cleanOptionalCacheDimension("schemaFp", def.schemaFp);
 
     return async (args: TArgs, ctx?: { runId?: string }): Promise<TResult> => {
-      const runId = cleanIdentityValue(ctx?.runId);
+      const runId = cleanIdentityValue(ctx?.runId) ?? this.currentRunId();
       const cacheable = level <= 1 && ttlSeconds !== undefined && runId !== undefined && this.subject !== undefined;
 
       if (runId) {
@@ -1294,7 +2053,8 @@ export class Punk {
       "GET",
       path,
     );
-    return requireArrayProperty<Pattern>(body, "patterns", "GET", path);
+    return requireArrayProperty<unknown>(body, "patterns", "GET", path)
+      .map((pattern, index) => requirePatternRecord(pattern, "GET", path, `patterns[${index}]`));
   }
 
   async artifacts(): Promise<Artifact[]> {
@@ -1303,7 +2063,8 @@ export class Punk {
       "GET",
       path,
     );
-    return requireArrayProperty<Artifact>(body, "artifacts", "GET", path);
+    return requireArrayProperty<unknown>(body, "artifacts", "GET", path)
+      .map((artifact, index) => requireArtifactRecord(artifact, "GET", path, `artifacts[${index}]`));
   }
 
   async artifactDetail(id: string): Promise<ArtifactDetail> {
@@ -1314,6 +2075,53 @@ export class Punk {
   async runDetail(id: string): Promise<RunDetail> {
     const path = `/api/v1/runs/${encodeURIComponent(cleanPathId("run id", id))}`;
     return requireRunDetailResult(await this.request<unknown>("GET", path), "GET", path);
+  }
+
+  async explain(runId: string): Promise<RouteExplanation | null> {
+    return this.runDetail(runId).then((detail) => detail.run.routeExplanation ?? null);
+  }
+
+  async savingsForRun(runId: string): Promise<RunSavings> {
+    const detail = await this.runDetail(runId);
+    return {
+      runId: detail.run.id,
+      route: detail.run.route,
+      status: detail.run.status,
+      costUsd: detail.run.costUsd,
+      savedUsd: detail.run.savedUsd,
+      ghostSavedUsd: detail.run.ghostSavedUsd ?? 0,
+      latencyMs: detail.run.latencyMs,
+      inputTokens: detail.run.inputTokens,
+      outputTokens: detail.run.outputTokens,
+    };
+  }
+
+  async sideEffectsForRun(runId: string): Promise<SideEffectRecord[]> {
+    return this.runDetail(runId).then((detail) => detail.sideEffects);
+  }
+
+  async waitForRun(runId: string, opts: RunWaitOptions = {}): Promise<RunDetail> {
+    for await (const detail of this.watchRun(runId, opts)) {
+      if (isTerminalRunStatus(detail.run.status)) return detail;
+    }
+    throw new Error(`Punk waitForRun(${cleanPathId("run id", runId)}) ended before the run reached a terminal status`);
+  }
+
+  async *watchRun(runId: string, opts: RunWaitOptions = {}): AsyncIterable<RunDetail> {
+    const id = cleanPathId("run id", runId);
+    const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_WAIT_POLL_INTERVAL_MS;
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
+    const startedAt = Date.now();
+    while (true) {
+      if (opts.signal?.aborted) throw new Error("Punk watchRun aborted");
+      if (Date.now() - startedAt > timeoutMs) {
+        throw new Error(`Punk watchRun(${id}) timed out after ${timeoutMs}ms`);
+      }
+      const detail = await this.runDetail(id);
+      yield detail;
+      if (isTerminalRunStatus(detail.run.status)) return;
+      await checkedDelay(pollIntervalMs, opts.signal);
+    }
   }
 
   async receipt(id: string): Promise<PunkReceipt> {
@@ -1357,12 +2165,15 @@ export class Punk {
     sideEffectLevel?: SideEffectLevel,
     schemaFp?: string,
   ): Promise<{ hit: boolean; result?: unknown }> {
+    const method = "POST";
+    const path = "/api/v1/tool-cache/check";
     try {
-      return await this.request<{ hit: boolean; result?: unknown }>(
-        "POST",
-        "/api/v1/tool-cache/check",
+      const body = await this.request<unknown>(
+        method,
+        path,
         { toolName, appId: this.app, subject: this.subject, args, sideEffectLevel, schemaFp },
       );
+      return requireToolCacheCheckResult(body, method, path);
     } catch {
       return { hit: false };
     }
@@ -1377,8 +2188,10 @@ export class Punk {
     sideEffectLevel?: SideEffectLevel,
     schemaFp?: string,
   ): Promise<void> {
+    const method = "POST";
+    const path = "/api/v1/tool-cache/store";
     try {
-      await this.request<{ ok: boolean }>("POST", "/api/v1/tool-cache/store", {
+      const body = await this.request<unknown>(method, path, {
         toolName,
         appId: this.app,
         subject: this.subject,
@@ -1388,6 +2201,7 @@ export class Punk {
         sideEffectLevel,
         schemaFp,
       });
+      requireOkResult(body, method, path);
     } catch {
       // caching is an optimization, never a failure mode
     }
@@ -1494,6 +2308,10 @@ export class Punk {
           message = String(error);
         }
       }
+      const details = ["code", "type"]
+        .map((key) => (typeof error[key] === "string" ? error[key].trim() : ""))
+        .filter((value) => value.length > 0 && value !== message);
+      if (details.length > 0) message += ` (${[...new Set(details)].join(", ")})`;
     } else if (typeof data?.message === "string" && data.message.trim()) {
       message = data.message.trim();
       if (typeof error === "string" && error.trim() && error.trim() !== message) {
@@ -1508,6 +2326,18 @@ export class Punk {
       message += `: ${data.validation.slice(0, 3).map((v: unknown) => String(v)).join("; ")}`;
     }
     return message.slice(0, 500);
+  }
+
+  private assertStreamFrameOk(method: string, path: string, frame: SseFrame, raw: any): void {
+    if (frame.event !== "error" && raw?.type !== "error" && raw?.error === undefined) return;
+    let text = "";
+    try {
+      text = JSON.stringify(raw);
+    } catch {
+      text = frame.data;
+    }
+    const message = this.responseErrorMessage(text) || frame.data.slice(0, 500);
+    throw new Error(`Punk API ${method} ${path} stream failed${message ? ` — ${message}` : ""}`);
   }
 
   /** Tracing is observability, not control flow — failures are swallowed. */

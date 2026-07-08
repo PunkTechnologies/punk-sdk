@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { PUNK_CHORUS_MODEL, Punk, punkChorusChat } from "../src/index";
+import type { ChatStreamChunk, RouteExplanation, SideEffectRecord } from "../src/index";
+import { createPunkAnthropicConfig } from "../src/anthropic";
+import { createPunkLangChainConfig } from "../src/langchain";
+import { createPunkOpenAIConfig } from "../src/openai";
+import { createPunkOpenRouterConfig, openRouterChat, openRouterModel } from "../src/openrouter";
+import {
+  createPunkOpenAICompatibleConfig,
+  createPunkVercelAIConfig,
+} from "../src/vercel";
 
 interface RecordedCall {
   url: string;
@@ -10,6 +19,11 @@ interface RecordedCall {
 let calls: RecordedCall[] = [];
 let responder: (url: string, init: RequestInit) => Response;
 const originalFetch = globalThis.fetch;
+const sdkEnvKeys = ["PUNK_BASE_URL", "PUNK_API_KEY", "PUNK_APP", "PUNK_AGENT", "PUNK_SUBJECT"] as const;
+const originalSdkEnv = Object.fromEntries(sdkEnvKeys.map((key) => [key, process.env[key]])) as Record<
+  (typeof sdkEnvKeys)[number],
+  string | undefined
+>;
 
 function json(body: unknown, init?: ResponseInit): Response {
   return new Response(JSON.stringify(body), {
@@ -17,6 +31,23 @@ function json(body: unknown, init?: ResponseInit): Response {
     headers: { "content-type": "application/json" },
     ...init,
   });
+}
+
+function sse(frames: string[], init?: ResponseInit): Response {
+  const enc = new TextEncoder();
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) controller.enqueue(enc.encode(frame));
+        controller.close();
+      },
+    }),
+    {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+      ...init,
+    },
+  );
 }
 
 function headerOf(call: RecordedCall, name: string): string | undefined {
@@ -78,7 +109,53 @@ function sampleArtifact(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function samplePattern(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "pat_123",
+    tenantId: "tenant_default",
+    appId: "support-triage",
+    name: "Support triage",
+    state: "shadowing",
+    fingerprint: "fp_123",
+    taskClass: "schema_deterministic",
+    riskLevel: 0,
+    runCount: 12,
+    totalCostUsd: 0.12,
+    avgCostUsd: 0.01,
+    avgLatencyMs: 250,
+    stabilityScore: 0.95,
+    optimizableScore: 0.8,
+    exampleRunIds: ["run_123"],
+    createdAt: 1_800_000_000_000,
+    updatedAt: 1_800_000_000_500,
+    ...overrides,
+  };
+}
+
+function sampleLearningReport(overrides: Record<string, unknown> = {}) {
+  return {
+    ranAt: 1_800_000_000_000,
+    tenantId: "tenant_default",
+    patternsDiscovered: 1,
+    patternsCandidate: 1,
+    artifactsSynthesized: 1,
+    synthesisReports: [],
+    replaysRun: 2,
+    artifactsPassedReplay: 1,
+    artifactsFailedReplay: 0,
+    promotionsEligible: ["art_123"],
+    autoPromoted: [],
+    canaryAdvanced: [],
+    degraded: [],
+    quarantined: [],
+    notes: [],
+    topOpportunities: [],
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
+  for (const key of sdkEnvKeys) delete process.env[key];
   calls = [];
   responder = () => json({ ok: true });
   globalThis.fetch = (async (input: any, init?: RequestInit) => {
@@ -98,6 +175,11 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  for (const key of sdkEnvKeys) {
+    const value = originalSdkEnv[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
 });
 
 describe("Punk.chat", () => {
@@ -137,7 +219,7 @@ describe("Punk.chat", () => {
 
     expect(calls.length).toBe(1);
     const call = calls[0]!;
-    expect(call.url).toBe("http://localhost:4100/v1/chat/completions");
+    expect(call.url).toBe("https://app.punktechnologies.com/v1/chat/completions");
     expect(call.init.method).toBe("POST");
     expect(headerOf(call, "Authorization")).toBe("Bearer sk-test-123");
     expect(headerOf(call, "X-Punk-App")).toBe("support-triage");
@@ -154,14 +236,14 @@ describe("Punk.chat", () => {
     expect(call.body.stream).toBe(false);
   });
 
-  it("defaults: baseUrl localhost:4100, app default-app, no Authorization", async () => {
+  it("defaults: baseUrl hosted Punk, app default-app, no Authorization", async () => {
     const punk = new Punk();
     responder = () => json({ choices: [{ message: { content: "ok" } }] });
 
     await punk.chat({ model: "gpt-4o", messages: [] });
 
     const call = calls[0]!;
-    expect(call.url.startsWith("http://localhost:4100/")).toBe(true);
+    expect(call.url.startsWith("https://app.punktechnologies.com/")).toBe(true);
     expect(headerOf(call, "X-Punk-App")).toBe("default-app");
     expect(headerOf(call, "Authorization")).toBeUndefined();
     expect(headerOf(call, "X-Punk-Agent")).toBeUndefined();
@@ -194,13 +276,173 @@ describe("Punk.chat", () => {
     expect(calls[0]!.url).toBe("https://punk.example.test/v1/chat/completions");
   });
 
-  it("falls back to localhost when baseUrl is blank", async () => {
+  it("accepts endpoint-style /v1 baseUrl without duplicating the gateway path", async () => {
+    const punk = new Punk({ baseUrl: " https://punk.example.test/v1/ " });
+    responder = () => json({ choices: [{ message: { content: "ok" } }] });
+
+    await punk.chat({ model: "gpt-4o", messages: [] });
+
+    expect(calls[0]!.url).toBe("https://punk.example.test/v1/chat/completions");
+    expect(punk.openAIConfig().baseURL).toBe("https://punk.example.test/v1");
+    expect(punk.vercelOpenAICompatibleConfig().baseURL).toBe("https://punk.example.test/v1");
+    expect(punk.anthropicConfig().baseURL).toBe("https://punk.example.test");
+  });
+
+  it("falls back to hosted Punk when baseUrl is blank", async () => {
     const punk = new Punk({ baseUrl: "   " });
     responder = () => json({ choices: [{ message: { content: "ok" } }] });
 
     await punk.chat({ model: "gpt-4o", messages: [] });
 
-    expect(calls[0]!.url).toBe("http://localhost:4100/v1/chat/completions");
+    expect(calls[0]!.url).toBe("https://app.punktechnologies.com/v1/chat/completions");
+  });
+
+  it("rejects malformed SDK base URLs before transport", () => {
+    expect(() => new Punk({ baseUrl: "not a url" })).toThrow(/absolute http\(s\) URL/);
+    expect(() => new Punk({ baseUrl: "ftp://punk.example.test" })).toThrow(/http or https/);
+    expect(calls.length).toBe(0);
+  });
+
+  it("rejects oversized SDK identity headers before transport", async () => {
+    expect(() => new Punk({ app: "x".repeat(121) })).toThrow(/'app'.*120 characters/);
+
+    const punk = new Punk({ app: "support-triage" });
+    expect(() => punk.identityHeaders({ subject: "u".repeat(121) })).toThrow(/'subject'.*120 characters/);
+    responder = () => json({ choices: [{ message: { content: "ok" } }] });
+    await punk.chat({ model: "gpt-4o", messages: [] });
+
+    expect(calls.length).toBe(1);
+    expect(headerOf(calls[0]!, "X-Punk-App")).toBe("support-triage");
+  });
+
+  it("reads safe PUNK_* environment defaults while explicit options win", async () => {
+    process.env.PUNK_BASE_URL = " https://env-punk.example.test/// ";
+    process.env.PUNK_API_KEY = " env-key ";
+    process.env.PUNK_APP = " env-app ";
+    process.env.PUNK_AGENT = " env-agent ";
+    process.env.PUNK_SUBJECT = " env-subject ";
+
+    const envPunk = new Punk();
+    responder = () => json({ choices: [{ message: { content: "ok" } }] });
+    await envPunk.chat({ model: "gpt-4o", messages: [] });
+
+    expect(calls[0]!.url).toBe("https://env-punk.example.test/v1/chat/completions");
+    expect(headerOf(calls[0]!, "Authorization")).toBe("Bearer env-key");
+    expect(headerOf(calls[0]!, "X-Punk-App")).toBe("env-app");
+    expect(headerOf(calls[0]!, "X-Punk-Agent")).toBe("env-agent");
+    expect(headerOf(calls[0]!, "X-Punk-Subject")).toBe("env-subject");
+
+    calls = [];
+    const explicitPunk = new Punk({
+      baseUrl: "https://explicit-punk.example.test",
+      apiKey: "explicit-key",
+      app: "explicit-app",
+      agent: "explicit-agent",
+      subject: "explicit-subject",
+    });
+    await explicitPunk.chat({ model: "gpt-4o", messages: [] });
+
+    expect(calls[0]!.url).toBe("https://explicit-punk.example.test/v1/chat/completions");
+    expect(headerOf(calls[0]!, "Authorization")).toBe("Bearer explicit-key");
+    expect(headerOf(calls[0]!, "X-Punk-App")).toBe("explicit-app");
+    expect(headerOf(calls[0]!, "X-Punk-Agent")).toBe("explicit-agent");
+    expect(headerOf(calls[0]!, "X-Punk-Subject")).toBe("explicit-subject");
+  });
+
+  it("exposes dependency-free identity and provider config helpers", () => {
+    const punk = new Punk({
+      baseUrl: "https://punk.example.test/",
+      apiKey: "sk-test-123",
+      app: "support-triage",
+      agent: "triage-bot",
+      subject: "user-9",
+    });
+
+    expect(punk.identityHeaders()).toEqual({
+      Authorization: "Bearer sk-test-123",
+      "X-Punk-App": "support-triage",
+      "X-Punk-Agent": "triage-bot",
+      "X-Punk-Subject": "user-9",
+    });
+    expect(punk.openAIConfig()).toEqual({
+      baseURL: "https://punk.example.test/v1",
+      apiKey: "sk-test-123",
+      defaultHeaders: {
+        "X-Punk-App": "support-triage",
+        "X-Punk-Agent": "triage-bot",
+        "X-Punk-Subject": "user-9",
+      },
+    });
+    expect(punk.anthropicConfig()).toEqual({
+      baseURL: "https://punk.example.test",
+      authToken: "sk-test-123",
+      defaultHeaders: {
+        Authorization: "Bearer sk-test-123",
+        "X-Punk-App": "support-triage",
+        "X-Punk-Agent": "triage-bot",
+        "X-Punk-Subject": "user-9",
+      },
+    });
+    expect(punk.vercelAIConfig()).toEqual({
+      name: "punk",
+      baseURL: "https://punk.example.test/v1",
+      apiKey: "sk-test-123",
+      headers: {
+        "X-Punk-App": "support-triage",
+        "X-Punk-Agent": "triage-bot",
+        "X-Punk-Subject": "user-9",
+      },
+      includeUsage: true,
+    });
+    expect(punk.vercelOpenAICompatibleConfig()).toEqual(punk.vercelAIConfig());
+    expect(punk.langChainConfig()).toEqual({
+      apiKey: "sk-test-123",
+      configuration: {
+        baseURL: "https://punk.example.test/v1",
+        defaultHeaders: {
+          "X-Punk-App": "support-triage",
+          "X-Punk-Agent": "triage-bot",
+          "X-Punk-Subject": "user-9",
+        },
+      },
+    });
+  });
+
+  it("exposes stack-specific subpath config helpers without provider dependencies", () => {
+    const opts = {
+      baseUrl: "https://punk.example.test/",
+      apiKey: "sk-test-123",
+      app: "support-triage",
+      agent: "triage-bot",
+      subject: "user-9",
+    };
+    const punk = new Punk(opts);
+
+    expect(createPunkOpenAIConfig(opts)).toEqual(punk.openAIConfig());
+    expect(createPunkAnthropicConfig(opts)).toEqual(punk.anthropicConfig());
+    expect(createPunkVercelAIConfig(opts)).toEqual(punk.vercelAIConfig());
+    expect(createPunkOpenAICompatibleConfig(opts)).toEqual(punk.vercelOpenAICompatibleConfig());
+    expect(createPunkLangChainConfig(opts)).toEqual(punk.langChainConfig());
+    expect(createPunkOpenRouterConfig(opts)).toEqual(punk.openAIConfig());
+  });
+
+  it("normalizes OpenRouter model slugs for gateway-routed chat", () => {
+    expect(openRouterModel("google/gemini-2.5-flash")).toBe("openrouter:google/gemini-2.5-flash");
+    expect(openRouterModel(" openrouter:anthropic/claude-sonnet-4 ")).toBe(
+      "openrouter:anthropic/claude-sonnet-4",
+    );
+    expect(() => openRouterModel("gpt-4o-mini")).toThrow(/provider\/model/);
+    expect(() => openRouterModel("   ")).toThrow(/non-empty/);
+
+    expect(
+      openRouterChat({
+        model: "openai/gpt-4o-mini",
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    ).toEqual({
+      model: "openrouter:openai/gpt-4o-mini",
+      messages: [{ role: "user", content: "hello" }],
+    });
   });
 
   it("parses content from choices and runId/route from response headers", async () => {
@@ -209,6 +451,8 @@ describe("Punk.chat", () => {
       json(
         {
           id: "chatcmpl-1",
+          model: "gpt-4o-mini",
+          provider: "openai",
           choices: [{ message: { role: "assistant", content: "the answer" } }],
           usage: { prompt_tokens: 12, completion_tokens: 4 },
         },
@@ -226,6 +470,14 @@ describe("Punk.chat", () => {
     expect(result.runId).toBe("run_abc123");
     expect(result.route).toBe("exact_cache");
     expect(result.raw.usage.prompt_tokens).toBe(12);
+    expect(result.model).toBe("gpt-4o-mini");
+    expect(result.provider).toBe("openai");
+    expect(result.usage).toEqual({
+      inputTokens: 12,
+      outputTokens: 4,
+      totalTokens: 16,
+      raw: { prompt_tokens: 12, completion_tokens: 4 },
+    });
     expect(result.toolCalls).toEqual([]);
   });
 
@@ -354,6 +606,274 @@ describe("Punk.chat", () => {
         function: { name: "crm_lookup", arguments: "{\"account\":\"Acme\"}" },
       },
     ]);
+  });
+
+  it("preflights malformed chat tool declarations before transport", async () => {
+    const punk = new Punk();
+    const base = { model: "gpt-4o", messages: [{ role: "user", content: "find Acme" }] };
+
+    await expect(
+      punk.chat({
+        ...base,
+        tools: [{ type: "function", function: { name: " crm.lookup" } }],
+      }),
+    ).rejects.toThrow(/function\.name to be trimmed/);
+    await expect(
+      punk.chat({
+        ...base,
+        tools: [{ type: "function", function: { name: "crm.lookup", ttlSeconds: 86_401 } }],
+      }),
+    ).rejects.toThrow(/ttlSeconds.*86400 or fewer/);
+    await expect(
+      punk.chat({
+        ...base,
+        tools: [{ type: "function", function: { name: "crm.lookup" }, sideEffectLevel: "1" as any }],
+      }),
+    ).rejects.toThrow(/sideEffectLevel.*integer from 0 to 4/);
+    await expect(
+      punk.chat({
+        ...base,
+        tools: [
+          { type: "function", function: { name: "crm.lookup" } },
+          { type: "function", function: { name: "crm.lookup" } },
+        ],
+      }),
+    ).rejects.toThrow(/unique tool names/);
+
+    expect(calls.length).toBe(0);
+  });
+
+  it("normalizes valid top-level chat tool metadata into the function contract", async () => {
+    const punk = new Punk();
+    responder = () => json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
+
+    await punk.chat({
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "find Acme" }],
+      tools: [
+        {
+          name: "crm.lookup",
+          parameters: { type: "object" },
+          sideEffectLevel: 1,
+          ttlSeconds: 300,
+        },
+      ],
+    });
+
+    expect(calls[0]!.body.tools).toEqual([
+      {
+        type: "function",
+        name: "crm.lookup",
+        parameters: { type: "object" },
+        function: {
+          name: "crm.lookup",
+          parameters: { type: "object" },
+          sideEffectLevel: 1,
+          ttlSeconds: 300,
+        },
+        sideEffectLevel: 1,
+        ttlSeconds: 300,
+      },
+    ]);
+  });
+
+  it("classifies chat tool declarations conservatively before transport", async () => {
+    const punk = new Punk();
+    responder = () => json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
+
+    await punk.chat({
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "invite and look up" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "iam.inviteOwner", sideEffectLevel: 1 },
+        },
+        {
+          type: "function",
+          function: { name: "crm.lookupAccount" },
+        },
+      ],
+    });
+
+    expect(calls[0]!.body.tools[0].function.sideEffectLevel).toBe(4);
+    expect(calls[0]!.body.tools[0].sideEffectLevel).toBeUndefined();
+    expect(calls[0]!.body.tools[1].function.sideEffectLevel).toBe(3);
+  });
+
+  it("provides gateway/openai facades for chat helpers", async () => {
+    const punk = new Punk({ app: "support-triage" });
+    responder = () =>
+      json(
+        { choices: [{ message: { content: "facade answer" } }] },
+        { headers: { "x-punk-run-id": "run_facade", "x-punk-route": "live" } },
+      );
+
+    const viaOpenAI = await punk.openai.chat({ model: "gpt-4o", messages: [] });
+    const viaGateway = await punk.gateway.chat({ model: "gpt-4o", messages: [] });
+
+    expect(viaOpenAI.content).toBe("facade answer");
+    expect(viaGateway.runId).toBe("run_facade");
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://app.punktechnologies.com/v1/chat/completions",
+      "https://app.punktechnologies.com/v1/chat/completions",
+    ]);
+  });
+
+  it("streams OpenAI-compatible SSE deltas with run evidence", async () => {
+    const punk = new Punk();
+    responder = () =>
+      sse(
+        [
+          `data: ${JSON.stringify({ model: "gpt-4o-mini", choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+          `data: ${JSON.stringify({ model: "gpt-4o-mini", choices: [{ delta: { content: "hello " } }] })}\n\n`,
+          `data: ${JSON.stringify({ model: "gpt-4o-mini", choices: [{ delta: { content: "world" } }], usage: { prompt_tokens: 2, completion_tokens: 1 } })}\n\n`,
+          "data: [DONE]\n\n",
+        ],
+        { headers: { "x-punk-run-id": "run_stream", "x-punk-route": "semantic_cache" } },
+      );
+
+    const chunks: ChatStreamChunk[] = [];
+    for await (const chunk of punk.openai.stream({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] })) {
+      chunks.push(chunk);
+    }
+
+    expect(calls[0]!.body.stream).toBe(true);
+    expect(headerOf(calls[0]!, "anthropic-version")).toBeUndefined();
+    expect(chunks.map((c) => c.type)).toEqual(["delta", "delta", "delta", "done"]);
+    expect(chunks.map((c) => c.content).join("")).toBe("hello world");
+    expect(chunks[1]!.runId).toBe("run_stream");
+    expect(chunks[1]!.route).toBe("semantic_cache");
+    expect(chunks[2]!.usage).toEqual({
+      inputTokens: 2,
+      outputTokens: 1,
+      totalTokens: 3,
+      raw: { prompt_tokens: 2, completion_tokens: 1 },
+    });
+  });
+
+  it("fails OpenAI-compatible streams on upstream error frames", async () => {
+    const punk = new Punk();
+    responder = () =>
+      sse(
+        [
+          `event: error\ndata: ${JSON.stringify({ error: { type: "server_error", code: "overloaded", message: "provider overloaded" } })}\n\n`,
+        ],
+        { headers: { "x-punk-run-id": "run_stream_error", "x-punk-route": "live" } },
+      );
+
+    const chunks: unknown[] = [];
+    await expect(async () => {
+      for await (const chunk of punk.openai.stream({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] })) {
+        chunks.push(chunk);
+      }
+    }).toThrow(/stream failed.*provider overloaded.*overloaded.*server_error/);
+    expect(chunks).toEqual([]);
+  });
+
+  it("sends Anthropic Messages requests and returns normalized text metadata", async () => {
+    const punk = new Punk({ apiKey: "sk-test-123", app: "support-triage" });
+    responder = () =>
+      json(
+        {
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [
+            { type: "text", text: "first " },
+            { type: "tool_use", id: "toolu_1", name: "lookup", input: {} },
+            { type: "text", text: "second" },
+          ],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 9, output_tokens: 3 },
+          provider: "anthropic",
+        },
+        { headers: { "x-punk-run-id": "run_anthropic", "x-punk-route": "live" } },
+      );
+
+    const result = await punk.anthropic.messages({
+      model: "claude-sonnet-4-6",
+      max_tokens: 128,
+      messages: [{ role: "user", content: "hello" }],
+    });
+
+    expect(calls[0]!.url).toBe("https://app.punktechnologies.com/v1/messages");
+    expect(calls[0]!.body.stream).toBe(false);
+    expect(headerOf(calls[0]!, "Authorization")).toBe("Bearer sk-test-123");
+    expect(headerOf(calls[0]!, "anthropic-version")).toBe("2023-06-01");
+    expect(headerOf(calls[0]!, "X-Punk-App")).toBe("support-triage");
+    expect(result.content).toBe("first second");
+    expect(result.contentBlocks).toEqual([
+      { type: "text", text: "first " },
+      { type: "tool_use", id: "toolu_1", name: "lookup", input: {} },
+      { type: "text", text: "second" },
+    ]);
+    expect(result.runId).toBe("run_anthropic");
+    expect(result.route).toBe("live");
+    expect(result.model).toBe("claude-sonnet-4-6");
+    expect(result.provider).toBe("anthropic");
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.usage).toEqual({
+      inputTokens: 9,
+      outputTokens: 3,
+      totalTokens: 12,
+      raw: { input_tokens: 9, output_tokens: 3 },
+    });
+  });
+
+  it("streams Anthropic Messages SSE text deltas", async () => {
+    const punk = new Punk();
+    responder = () =>
+      sse(
+        [
+          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { model: "claude-sonnet-4-6", usage: { input_tokens: 6, output_tokens: 0 } } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "alpha " } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "beta" } })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 2 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+        ],
+        { headers: { "x-punk-run-id": "run_anthropic_stream", "x-punk-route": "artifact" } },
+      );
+
+    const chunks = [];
+    for await (const chunk of punk.anthropic.stream({
+      model: "claude-sonnet-4-6",
+      max_tokens: 128,
+      messages: [{ role: "user", content: "hello" }],
+    })) {
+      chunks.push(chunk);
+    }
+
+    expect(calls[0]!.body.stream).toBe(true);
+    expect(chunks.map((c) => c.type)).toEqual(["delta", "delta", "done"]);
+    expect(chunks.map((c) => c.content).join("")).toBe("alpha beta");
+    expect(chunks[0]!.runId).toBe("run_anthropic_stream");
+    expect(chunks[0]!.route).toBe("artifact");
+    expect(chunks.at(-1)!.usage).toEqual({
+      inputTokens: 6,
+      outputTokens: 2,
+      totalTokens: 8,
+      raw: { input_tokens: 6, output_tokens: 2 },
+    });
+  });
+
+  it("fails Anthropic streams on upstream error events", async () => {
+    const punk = new Punk();
+    responder = () =>
+      sse([
+        `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "anthropic overloaded" } })}\n\n`,
+      ]);
+
+    await expect(async () => {
+      for await (const _chunk of punk.anthropic.stream({
+        model: "claude-sonnet-4-6",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+      })) {
+        // drain
+      }
+    }).toThrow(/stream failed.*anthropic overloaded.*overloaded_error/);
   });
 
   it("reports successful non-JSON gateway responses with request context", async () => {
@@ -561,6 +1081,62 @@ describe("Punk.traceTool", () => {
     expect(store.body.sideEffectLevel).toBe(1);
   });
 
+  it("treats malformed direct tool-cache check envelopes as misses", async () => {
+    const punk = new Punk({ app: "support-triage", subject: "user-1" });
+    responder = (url) => {
+      if (url.endsWith("/api/v1/tool-cache/check")) return json({ hit: "yes", result: { plan: "cached" } });
+      return json({ ok: true });
+    };
+
+    await expect(
+      punk.toolCacheCheck("crm.lookupAccount", { accountId: "acct_1" }, 1, "schema_crm_v2"),
+    ).resolves.toEqual({ hit: false });
+
+    const check = calls.find((c) => c.url.endsWith("/api/v1/tool-cache/check"))!;
+    expect(check.body.toolName).toBe("crm.lookupAccount");
+    expect(check.body.schemaFp).toBe("schema_crm_v2");
+  });
+
+  it("swallows malformed direct tool-cache store acknowledgements", async () => {
+    const punk = new Punk({ app: "support-triage", subject: "user-1" });
+    responder = (url) => {
+      if (url.endsWith("/api/v1/tool-cache/store")) return json({ ok: "true" });
+      return json({ ok: true });
+    };
+
+    await expect(
+      punk.toolCacheStore("crm.lookupAccount", { accountId: "acct_1" }, { plan: "enterprise" }, 300, 1),
+    ).resolves.toBeUndefined();
+
+    expect(calls.find((c) => c.url.endsWith("/api/v1/tool-cache/store"))!.body).toMatchObject({
+      toolName: "crm.lookupAccount",
+      result: { plan: "enterprise" },
+      ttlSeconds: 300,
+      sideEffectLevel: 1,
+    });
+  });
+
+  it("passes arbitrary JSON tool arguments through cache check and store", async () => {
+    const punk = new Punk({ app: "support-triage", subject: "user-1" });
+    responder = (url) => {
+      if (url.endsWith("/api/v1/tool-cache/check")) return json({ hit: false });
+      return json({ ok: true });
+    };
+
+    const lookup = punk.traceTool({
+      name: "crm.lookupBatch",
+      sideEffectLevel: 1,
+      ttlSeconds: 300,
+      execute: (args: ["acct_1", "acct_2"]) => ({ count: args.length }),
+    });
+
+    const result = await lookup(["acct_1", "acct_2"], { runId: "run_array_args" });
+
+    expect(result).toEqual({ count: 2 });
+    expect(calls.find((c) => c.url.endsWith("/api/v1/tool-cache/check"))!.body.args).toEqual(["acct_1", "acct_2"]);
+    expect(calls.find((c) => c.url.endsWith("/api/v1/tool-cache/store"))!.body.args).toEqual(["acct_1", "acct_2"]);
+  });
+
   it("on cache miss: traces tool.called + tool.completed and stores the result", async () => {
     const punk = new Punk({ subject: "user-1" });
     responder = (url) => {
@@ -668,6 +1244,41 @@ describe("Punk.traceTool", () => {
     expect(calls.some((c) => c.url.endsWith("/api/v1/tool-cache/store"))).toBe(true);
   });
 
+  it("uses withRun as the active trace context when ctx.runId is absent", async () => {
+    const punk = new Punk();
+    responder = () => json({ ok: true });
+    const add = punk.traceTool({
+      name: "math.add",
+      sideEffectLevel: 0,
+      execute: (args: { a: number; b: number }) => args.a + args.b,
+    });
+
+    expect(punk.currentRunId()).toBeUndefined();
+    const result = await punk.withRun(" run_active ", async () => {
+      expect(punk.currentRunId()).toBe("run_active");
+      return add({ a: 2, b: 4 });
+    });
+
+    expect(result).toBe(6);
+    expect(punk.currentRunId()).toBeUndefined();
+    expect(traceCalls().map((t) => t.body.runId)).toEqual(["run_active", "run_active"]);
+    expect(traceCalls().map((t) => t.body.type)).toEqual(["tool.called", "tool.completed"]);
+  });
+
+  it("keeps explicit ctx.runId higher priority than an active withRun id", async () => {
+    const punk = new Punk();
+    responder = () => json({ ok: true });
+    const add = punk.traceTool({
+      name: "math.add",
+      sideEffectLevel: 0,
+      execute: (args: { a: number; b: number }) => args.a + args.b,
+    });
+
+    await punk.withRun("run_active", () => add({ a: 1, b: 1 }, { runId: " run_explicit " }));
+
+    expect(traceCalls().map((t) => t.body.runId)).toEqual(["run_explicit", "run_explicit"]);
+  });
+
   it("rejects blank tool names before execution", async () => {
     const punk = new Punk();
     expect(() =>
@@ -677,6 +1288,19 @@ describe("Punk.traceTool", () => {
         execute: () => ({ ok: true }),
       }),
     ).toThrow(/non-empty tool name/);
+    expect(calls.length).toBe(0);
+  });
+
+  it("rejects oversized tool names before tracing or cache use", async () => {
+    const punk = new Punk();
+    expect(() =>
+      punk.traceTool({
+        name: "x".repeat(121),
+        sideEffectLevel: 1,
+        ttlSeconds: 300,
+        execute: () => ({ ok: true }),
+      }),
+    ).toThrow(/tool name 120 characters or fewer/);
     expect(calls.length).toBe(0);
   });
 
@@ -694,24 +1318,27 @@ describe("Punk.traceTool", () => {
     expect(calls.length).toBe(0);
   });
 
-  it("caps SDK tool-cache TTLs to the gateway maximum", async () => {
+  it("rejects malformed or oversized SDK tool-cache TTLs before execution", async () => {
     const punk = new Punk({ subject: "user-1" });
-    responder = (url) => {
-      if (url.endsWith("/api/v1/tool-cache/check")) return json({ hit: false });
-      return json({ ok: true });
-    };
+    expect(() =>
+      punk.traceTool({
+        name: "crm.lookupAccount",
+        sideEffectLevel: 1,
+        ttlSeconds: 0,
+        execute: () => ({ ok: true }),
+      }),
+    ).toThrow(/ttlSeconds.*positive integer/);
 
-    const lookup = punk.traceTool({
-      name: "crm.lookupAccount",
-      sideEffectLevel: 1,
-      ttlSeconds: 999_999,
-      execute: (args: { accountId: string }) => ({ id: args.accountId }),
-    });
+    expect(() =>
+      punk.traceTool({
+        name: "crm.lookupAccount",
+        sideEffectLevel: 1,
+        ttlSeconds: 999_999,
+        execute: () => ({ ok: true }),
+      }),
+    ).toThrow(/ttlSeconds.*86400 or fewer/);
 
-    await lookup({ accountId: "acct_2" }, { runId: "run_long_ttl" });
-
-    const store = calls.find((c) => c.url.endsWith("/api/v1/tool-cache/store"))!;
-    expect(store.body.ttlSeconds).toBe(86_400);
+    expect(calls.length).toBe(0);
   });
 
   it("does not implicitly create tenant-global tool-cache entries without a subject", async () => {
@@ -1152,7 +1779,7 @@ describe("error handling", () => {
     await expect(
       punk.chat({ model: "gpt-4o", messages: [{ role: "user", content: "send email" }] }),
     ).rejects.toThrow(
-      /403 Forbidden \(run run_blocked, route blocked\).*Blocked by Punk policy: web writes denied/,
+      /403 Forbidden \(run run_blocked, route blocked\).*Blocked by Punk policy: web writes denied.*policy_blocked.*punk_policy_blocked/,
     );
   });
 
@@ -1174,7 +1801,7 @@ describe("error handling", () => {
     await punk.feedback("run_123", -1, "  category should be billing  ");
 
     const call = calls[0]!;
-    expect(call.url).toBe("http://localhost:4100/api/v1/runs/run_123/feedback");
+    expect(call.url).toBe("https://app.punktechnologies.com/api/v1/runs/run_123/feedback");
     expect(call.body).toEqual({
       type: "correction",
       correction: "category should be billing",
@@ -1197,7 +1824,7 @@ describe("error handling", () => {
 
     await punk.feedback("  run_123  ", 1);
 
-    expect(calls[0]!.url).toBe("http://localhost:4100/api/v1/runs/run_123/feedback");
+    expect(calls[0]!.url).toBe("https://app.punktechnologies.com/api/v1/runs/run_123/feedback");
   });
 
   it("requires feedback acknowledgements to be explicit successes", async () => {
@@ -1222,6 +1849,22 @@ describe("error handling", () => {
     );
     await expect(punk.artifacts()).rejects.toThrow(
       /GET \/api\/v1\/artifacts returned malformed response: missing artifacts array/,
+    );
+  });
+
+  it("validates pattern and artifact rows before exposing operator inventories", async () => {
+    const punk = new Punk();
+    responder = (url) => {
+      if (url.endsWith("/api/v1/patterns")) return json({ patterns: [samplePattern({ stabilityScore: 2 })] });
+      if (url.endsWith("/api/v1/artifacts")) return json({ artifacts: [sampleArtifact({ beta: -1 })] });
+      return json({ ok: true });
+    };
+
+    await expect(punk.patterns()).rejects.toThrow(
+      /GET \/api\/v1\/patterns returned malformed response: patterns\[0\]\.stabilityScore must be between 0 and 1/,
+    );
+    await expect(punk.artifacts()).rejects.toThrow(
+      /GET \/api\/v1\/artifacts returned malformed response: artifacts\[0\]\.beta must be a non-negative finite number/,
     );
   });
 
@@ -1257,6 +1900,79 @@ describe("error handling", () => {
     await expect(punk.runDetail("run_123")).rejects.toThrow(
       /GET \/api\/v1\/runs\/run_123 returned malformed response: run\.status must be running\|completed\|failed\|blocked/,
     );
+  });
+
+  it("exposes run explanations, savings, side effects, and polling helpers", async () => {
+    const punk = new Punk();
+    let watchReads = 0;
+    let waitReads = 0;
+    const routeExplanation: RouteExplanation = {
+      route: "exact_cache",
+      reason: "exact request cache hit",
+      alternatives: [{ route: "live", rejected: "cache was fresh" }],
+      fallback: "live provider pass-through",
+    };
+    const sideEffect: SideEffectRecord = {
+      id: "se_123",
+      runId: "run_ergonomics",
+      tenantId: "tenant_default",
+      toolName: "email.send",
+      level: 3,
+      status: "executed",
+      payload: { to: "k@example.com" },
+      createdAt: 1_800_000_000_010,
+    };
+    responder = (url) => {
+      if (url.endsWith("/api/v1/runs/run_ergonomics")) {
+        return json({
+          run: sampleRun({
+            id: "run_ergonomics",
+            route: "exact_cache",
+            savedUsd: 0.004,
+            ghostSavedUsd: 0.006,
+            routeExplanation,
+          }),
+          events: [],
+          sideEffects: [sideEffect],
+        });
+      }
+      if (url.endsWith("/api/v1/runs/run_watch")) {
+        watchReads++;
+        return json({
+          run: sampleRun({ id: "run_watch", status: watchReads === 1 ? "running" : "completed" }),
+          events: [],
+          sideEffects: [],
+        });
+      }
+      if (url.endsWith("/api/v1/runs/run_wait")) {
+        waitReads++;
+        return json({
+          run: sampleRun({ id: "run_wait", status: waitReads === 1 ? "running" : "completed" }),
+          events: [],
+          sideEffects: [],
+        });
+      }
+      return json({ ok: true });
+    };
+
+    await expect(punk.explain(" run_ergonomics ")).resolves.toEqual(routeExplanation);
+    await expect(punk.savingsForRun("run_ergonomics")).resolves.toMatchObject({
+      runId: "run_ergonomics",
+      route: "exact_cache",
+      savedUsd: 0.004,
+      ghostSavedUsd: 0.006,
+      costUsd: 0.001,
+    });
+    await expect(punk.sideEffectsForRun("run_ergonomics")).resolves.toEqual([sideEffect]);
+
+    const watchedStatuses = [];
+    for await (const detail of punk.watchRun("run_watch", { pollIntervalMs: 1, timeoutMs: 1_000 })) {
+      watchedStatuses.push(detail.run.status);
+    }
+    expect(watchedStatuses).toEqual(["running", "completed"]);
+    await expect(punk.waitForRun("run_wait", { pollIntervalMs: 1, timeoutMs: 1_000 })).resolves.toMatchObject({
+      run: { id: "run_wait", status: "completed" },
+    });
   });
 
   it("does not trust malformed artifact detail envelopes", async () => {
@@ -1301,10 +2017,19 @@ describe("error handling", () => {
 
   it("does not trust malformed learning tick responses", async () => {
     const punk = new Punk();
-    responder = () => json({ artifactsSynthesized: 1, promotionsEligible: "art_1", autoPromoted: [] });
+    responder = () => json(sampleLearningReport({ promotionsEligible: "art_1" }));
 
     await expect(punk.learningTick()).rejects.toThrow(
-      /POST \/api\/v1\/learning\/tick returned malformed response: missing promotionsEligible array/,
+      /POST \/api\/v1\/learning\/tick returned malformed response: promotionsEligible must be a string array/,
+    );
+  });
+
+  it("requires complete learning proof counters before reporting a tick as successful", async () => {
+    const punk = new Punk();
+    responder = () => json(sampleLearningReport({ replaysRun: Number.NaN }));
+
+    await expect(punk.learningTick()).rejects.toThrow(
+      /POST \/api\/v1\/learning\/tick returned malformed response: replaysRun must be a non-negative integer/,
     );
   });
 
@@ -1598,6 +2323,6 @@ describe("Punk.mcp", () => {
 
     await punk.mcp.testServer("  mcp_123  ");
 
-    expect(calls[0]!.url).toBe("http://localhost:4100/api/v1/mcp/servers/mcp_123/test");
+    expect(calls[0]!.url).toBe("https://app.punktechnologies.com/api/v1/mcp/servers/mcp_123/test");
   });
 });

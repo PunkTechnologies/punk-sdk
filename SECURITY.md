@@ -1,7 +1,11 @@
 # Security
 
-Report security issues privately by emailing security@punktechnologies.com.
+Please report suspected vulnerabilities privately:
 
-Do not open public issues for vulnerabilities, secrets, customer data, or bypasses of governance and side-effect controls.
+```text
+security@punktechnologies.com
+```
 
-This repository contains the public TypeScript SDK and examples only. The Punk hosted runtime, optimizer, learning system, replay/shadow infrastructure, policy engine, and dashboard are not part of this repository.
+Do not open a public issue for suspected credential exposure, auth bypass, tenant isolation issues, side-effect governance bypasses, replay/shadow suppression failures, SSRF, or package supply-chain compromise.
+
+The SDK is dependency-free and published from `packages/sdk` in `PunkTechnologies/punk`. Release provenance is enabled in package metadata.
