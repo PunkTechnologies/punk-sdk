@@ -1,5 +1,5 @@
-import { Punk } from "./index";
-import type { PunkClientConfigOptions, PunkLangChainConfig, PunkOptions } from "./index";
+import { Punk } from "./index.js";
+import type { PunkClientConfigOptions, PunkLangChainConfig, PunkOptions } from "./index.js";
 
 export type PunkLangChainConfigOptions = PunkOptions & PunkClientConfigOptions;
 

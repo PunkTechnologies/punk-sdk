@@ -1,0 +1,30 @@
+{
+  "name": "@punk/examples-langchain-governed-support-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A governed LangChain support agent using Punk for model routing, tool evidence, and policy.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@langchain/core": "1.2.3",
+    "@langchain/langgraph": "1.4.8",
+    "@langchain/openai": "1.5.5",
+    "@punktechnologies/sdk": "file:../..",
+    "dotenv": "17.4.2",
+    "langchain": "1.5.4",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "tsx": "4.23.1",
+    "typescript": "5.9.3"
+  }
+}

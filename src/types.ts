@@ -79,6 +79,8 @@ export interface PolicyVerdict {
   reason: string;
   trustTier?: TrustTier;
   sideEffectLevel?: SideEffectLevel;
+  /** Observe-mode evidence; the verdict is audited but SDK tool execution remains unchanged. */
+  enforcement?: "skipped (observe mode)";
 }
 
 /** Every optimized response must be explainable. */
@@ -164,6 +166,7 @@ export type TraceEventType =
   | "model.requested"
   | "model.failover"
   | "model.completed"
+  | "model.output_incomplete"
   | "chorus.contract"
   | "chorus.claim_graph"
   | "chorus.route_selected"
@@ -201,6 +204,7 @@ export type TraceEventType =
   | "drift.detected"
   | "tripwire.fired"
   | "user.feedback"
+  | "run.projection_failed"
   | "run.completed";
 
 export interface TraceEvent {
@@ -467,6 +471,14 @@ export interface SavingsSummary {
   liveRuns: number;
   optimizedRuns: number;
   blockedRuns: number;
+  /** Failed attempts remain observed traffic and may still carry provider cost. */
+  failedRuns: number;
+  /** Requests that have not reached a terminal state yet. */
+  runningRuns: number;
+  /** Completed rows whose route is outside Punk's known route buckets. */
+  unknownRuns: number;
+  /** Stored rows whose status is outside Punk's known run lifecycle. */
+  unknownStatusRuns: number;
   totalCostUsd: number;
   totalSavedUsd: number;
   /** Observe-mode ghost accounting: sum of per-run ghostSavedUsd. */

@@ -1,9 +1,9 @@
-import { Punk } from "./index";
+import { Punk } from "./index.js";
 import type {
   PunkClientConfigOptions,
   PunkOptions,
   PunkVercelOpenAICompatibleConfig,
-} from "./index";
+} from "./index.js";
 
 export type PunkVercelAIConfigOptions = PunkOptions & PunkClientConfigOptions;
 

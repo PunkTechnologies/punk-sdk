@@ -1,0 +1,53 @@
+name: Publish SDK
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.5
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          test "${GITHUB_REF_NAME}" = "v${VERSION}"
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Test
+        run: bun run test
+      - name: Build generated SDK dist
+        run: bun run build
+      - name: Check reproducible SDK dist
+        run: bun run dist:check
+      - name: Packed SDK runtime and TypeScript consumer
+        run: bun run pack:smoke
+      - name: Install pinned governed LangChain example
+        run: npm ci --ignore-scripts
+        working-directory: examples/langchain-governed-support-agent
+      - name: Verify governed LangChain example
+        run: npm run check
+        working-directory: examples/langchain-governed-support-agent
+      - name: Audit governed LangChain production dependencies
+        run: npm audit --omit=dev
+        working-directory: examples/langchain-governed-support-agent
+      - name: Publish to npm
+        run: npm publish --access public --provenance

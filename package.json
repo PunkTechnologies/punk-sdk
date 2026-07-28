@@ -1,6 +1,6 @@
 {
   "name": "@punktechnologies/sdk",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Gateway Agnostic SDK for Punk's hosted AI gateway: OpenAI, Anthropic, OpenRouter, Vercel AI SDK, LangChain, agent tracing, tool caching, and governance.",
   "license": "Apache-2.0",
   "type": "module",
@@ -59,7 +59,9 @@
     "build": "bun build src/index.ts src/openai.ts src/anthropic.ts src/vercel.ts src/langchain.ts src/openrouter.ts --outdir dist --target node --format esm && tsc -p tsconfig.build.json",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
+    "dist:check": "bun scripts/check-dist.ts",
     "pack:check": "npm pack --dry-run",
+    "pack:smoke": "bun scripts/package-smoke.ts",
     "prepack": "bun run build",
     "prepublishOnly": "bun run build && bun run test && bun run typecheck"
   },

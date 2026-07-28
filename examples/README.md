@@ -16,6 +16,7 @@ Each file is self-contained and heavily commented, with its install command in t
 | [`chorus-openai-sdk.ts`](chorus-openai-sdk.ts) | gateway-only | `model: "punk/chorus"` with Chorus request options and receipt/evidence lookup |
 | [`vercel-ai-sdk.ts`](vercel-ai-sdk.ts) | gateway + SDK helper | `@ai-sdk/openai-compatible` + `generateText`; config from `punk.vercelOpenAICompatibleConfig()` |
 | [`langchain.ts`](langchain.ts) | gateway + SDK helper | `ChatOpenAI` with config from `punk.langChainConfig()` |
+| [`langchain-governed-support-agent/`](langchain-governed-support-agent/) | gateway + SDK + LangChain HITL | complete, pinned project with governed reads, approve/edit/reject review, an idempotent write, evidence lookup, and deterministic tests |
 | [`punk-sdk.ts`](punk-sdk.ts) | SDK | gateway chat → `withRun` traced tool → feedback → SOM fetch → savings |
 | [`curl.sh`](curl.sh) | raw HTTP | chat with headers, run detail, route explanation, savings |
 | [`claude-code-punk.md`](claude-code-punk.md) | Claude Code | `punk launch claude` model-backend mode plus optional MCP tools, prompt-ingest hook, workflows/SOM/savings as native tools |
@@ -30,4 +31,8 @@ npm create @punktechnologies/punk-agent@latest my-agent
 npx @punktechnologies/create-punk-agent@latest my-agent
 ```
 
-These files are intentionally outside the workspace build — they're not compiled or tested by `bun run typecheck` / `bun test`, and the non-Punk dependencies (`openai`, `ai`, `@langchain/openai`) are not installed in this repo.
+These files are intentionally outside the root SDK build, and the non-Punk
+dependencies (`openai`, `ai`, `@langchain/openai`) are not installed at the
+repository root. The governed LangChain project has its own exact dependency
+lock, deterministic tests, and `npm run check` command; public CI verifies it
+separately.

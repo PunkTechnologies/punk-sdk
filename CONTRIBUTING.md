@@ -21,5 +21,18 @@ bun run typecheck
 Before opening a pull request, run:
 
 ```bash
-bun run pack:check
+bun run typecheck
+bun run test
+bun run build
+bun run dist:check
+bun run pack:smoke
+```
+
+When changing the governed LangChain example, also run:
+
+```bash
+cd examples/langchain-governed-support-agent
+npm ci --ignore-scripts
+npm run check
+npm audit --omit=dev
 ```

@@ -97,11 +97,16 @@ Construct once per app/agent identity. Omit options to read `PUNK_BASE_URL`, `PU
 const punk = new Punk({
   baseUrl: "https://app.punktechnologies.com", // default
   apiKey: process.env.PUNK_API_KEY, // tenant API key from the hosted dashboard
+  requestTimeoutMs: 30_000,         // default for evidence, trace, and control-plane calls
   app: "support-triage",            // X-Punk-App
   agent: "triage-bot",              // X-Punk-Agent
   subject: "user-123",              // X-Punk-Subject (pseudonymous end user)
 });
 ```
+
+The request deadline covers the full response body and can be customized with
+`requestTimeoutMs` up to 15 minutes. Model calls retain their explicit `signal`
+cancellation behavior.
 
 ### Adapter config helpers
 
@@ -121,7 +126,7 @@ const model = new ChatOpenAI({
 });
 ```
 
-`identityHeaders()` returns the `X-Punk-*` headers, with optional `Authorization`. All config helpers accept per-call overrides such as `{ app, agent, subject, baseUrl, apiKey }`.
+`identityHeaders()` returns the `X-Punk-*` headers, with optional `Authorization`. All config helpers accept per-call overrides such as `{ app, agent, subject, baseUrl, apiKey }`. Extra `headers` may add tracing or transport metadata, but authentication and Punk identity headers must use those dedicated options and cannot be overridden generically.
 
 Stack-specific subpath imports expose the same dependency-free helpers without importing provider packages:
 
@@ -154,10 +159,48 @@ r.route;   // "live" | "exact_cache" | "artifact" | ... (x-punk-route header)
 r.usage;   // normalized input/output/total token counts when present
 r.model;   // response model when present
 r.provider;// response provider when present
+r.finishReason; // "stop" | "length" | "tool_calls" | provider-compatible value
 r.raw;     // the full OpenAI-shaped response body
 ```
 
+When a response carries tool calls, the typed SDK accepts the native OpenAI
+continuation transcript directly:
+
+```ts
+const answer = await punk.chat({
+  model: "gpt-4o-mini",
+  messages: [
+    { role: "user", content: "Look up account acct_42" },
+    { role: "assistant", content: null, tool_calls: r.toolCalls },
+    {
+      role: "tool",
+      tool_call_id: r.toolCalls[0]!.id,
+      content: JSON.stringify({ plan: "enterprise" }),
+    },
+  ],
+});
+```
+
 Every response carries a run id and the route Punk chose. `punk.runDetail(r.runId)` returns the full trace and the `RouteExplanation` — why this route, what was rejected, what it saved.
+
+Buffered `chat` and `anthropic.messages` calls have a 150-second end-to-end deadline so a stalled gateway cannot leave agent work pending forever. Set `bufferedTimeoutMs` on an individual call when the workload needs a tighter bound. Streaming calls remain caller-controlled through `signal`.
+
+Non-2xx responses throw a public `PunkApiResponseError`. Its `status`, `method`, and `path` fields are always present; `runId`, `route`, and `retryAfterSeconds` are populated when the gateway provides that evidence. This lets callers correlate blocked runs and schedule rate-limit retries without parsing an error message.
+
+```ts
+import { PunkApiResponseError } from "@punktechnologies/sdk";
+
+try {
+  await punk.chat({ model: "gpt-4o-mini", messages });
+} catch (error) {
+  if (error instanceof PunkApiResponseError && error.status === 429) {
+    scheduleRetry(error.retryAfterSeconds ?? 1);
+  }
+  throw error;
+}
+```
+
+Use `cacheBypass: true` when a call must skip response-cache serving but may refresh Punk's caches. Use `cacheNoStore: true` for sensitive or one-off calls that must neither consume nor populate exact-response, tool-plan, or semantic-response caches. Both controls stay in request headers and are never forwarded in provider JSON.
 
 Streaming is built in:
 
@@ -167,6 +210,7 @@ for await (const chunk of punk.streamChat({
   messages: [{ role: "user", content: "Stream a support reply." }]
 })) {
   if (chunk.type === "delta") process.stdout.write(chunk.content);
+  if (chunk.type === "done" && chunk.finishReason === "length") handleTruncation();
 }
 ```
 
@@ -176,6 +220,7 @@ for await (const chunk of punk.streamChat({
 const msg = await punk.anthropic.messages({
   model: "claude-sonnet-4-6",
   max_tokens: 256,
+  betas: ["your-beta-feature-token"], // optional; sent as anthropic-beta, never in JSON
   messages: [{ role: "user", content: "What is a deterministic artifact?" }]
 });
 
@@ -184,6 +229,7 @@ msg.contentBlocks; // original Anthropic content blocks
 msg.runId;
 msg.route;
 msg.usage;
+msg.stopReason;
 ```
 
 Streaming Anthropic-shaped responses works the same way:
@@ -195,6 +241,7 @@ for await (const chunk of punk.streamMessages({
   messages: [{ role: "user", content: "Stream a haiku about caching." }]
 })) {
   if (chunk.type === "delta") process.stdout.write(chunk.content);
+  if (chunk.type === "done" && chunk.stopReason === "max_tokens") handleTruncation();
 }
 ```
 
@@ -245,6 +292,7 @@ const lookupAccount = punk.traceTool({
   name: "crm.lookupAccount",
   sideEffectLevel: 1, // read-only external
   ttlSeconds: 300,    // level <= 1 + TTL => tool-result cache participation
+  schemaFp: "crm-account-v2",
   execute: async (args: { accountId: string }) => crm.get(args.accountId),
 });
 
@@ -263,16 +311,35 @@ Side-effect levels (PRD §17):
 | 3 | User-visible write | email, Slack, ticket creation |
 | 4 | High-impact | payments, deletion, permissions |
 
-Undeclared tools default to **level 3** (conservative). Levels 0–1 with a TTL are cached per tenant/subject; levels ≥ 2 emit `side_effect.planned` before execution so replay and shadow runs can suppress them. `traceTool` uses an explicit `{ runId }` when supplied, otherwise the active `withRun(...)` context. Without either, the tool still executes — just untraced. Cache and trace failures never break the tool call.
+Undeclared tools default to **level 3** (conservative). Levels 0–1 with a TTL can be cached only when Punk resolves one exact current server-owned authority for the authenticated API key used by the SDK cache endpoints. Immutable execution authority includes principal type, app, agent, subject, current grants, connector installation, credential revision, and tool contract. The opaque cache partition layers current local policy state onto that authority, so policy changes cannot reuse earlier entries. Callers cannot provide or override either value. Missing, ambiguous, revoked, externally governed, or non-cacheable authority degrades to a cache miss and no-op store. Persisted Buzz principals participate in managed workflow execution authority, but Buzz workflow execution does not currently perform tool-result cache lookup or storage. The old `permissionScopeFp` option and positional helper argument remain accepted as deprecated SDK inputs but are ignored and never sent. Levels >= 2 emit `side_effect.planned` before execution so replay and shadow runs can suppress them. `traceTool` uses an explicit `{ runId }` when supplied, otherwise the active `withRun(...)` context. Without either, the tool still executes, untraced and uncached. Cache and trace failures never break the tool call.
+
+Write tools can add `idempotencyKey: (args) => string` to record a stable, non-secret key as structured planned, executed, suppressed, and completion evidence. The resolver must return a trimmed string of at most 120 characters. Punk records the key but does not inject it into the external request; the handler must send the same key to the provider.
 
 ### `feedback(runId, rating, correction?)` — close the loop
 
 ```ts
-await punk.feedback(r.runId, 1);                       // thumbs up
+await punk.feedback(r.runId, 1);                       // thumbs up (stored as 5/5)
 await punk.feedback(r.runId, -1, "should be: billing"); // correction
 ```
 
 Feedback feeds the learner: corrections count against pattern stability and artifact confidence.
+
+Use named application metrics when your product can measure a concrete run outcome:
+
+```ts
+await punk.feedbackMetrics(r.runId, {
+  metrics: {
+    resolution: { score: true, reason: "ticket resolved" },
+    latency_ms: 120,
+  },
+  optimize: "max",
+  tags: { cohort: "support" },
+  source: "customer-outcome",
+  evaluator: { name: "support-score", version: "1" },
+});
+```
+
+The gateway bounds and normalizes metric names, nesting, values, tags, and provenance before appending them to the run's trace ledger. Metric evidence does not bypass replay, shadow, policy, or promotion gates.
 
 ### `fetchSom(url)` — semantic web fetch (token savings)
 
@@ -326,12 +393,14 @@ Observe-mode keys can read (click/type/select) but never perform web writes. Eve
 ### Read APIs
 
 ```ts
+await punk.models.list();      // typed gateway model selectors; no model run is created
 await punk.savings();          // SavingsSummary: runs, cost, saved USD/ms, hit rates
 await punk.patterns();         // discovered patterns and their lifecycle state
 await punk.artifacts();        // synthesized artifacts with confidence + evidence counts
+await punk.listRuns({ limit: 25, status: "completed" }); // bounded run page + filters/facets
 await punk.artifactDetail(id); // artifact + replay/shadow evaluations + source pattern
 await punk.runDetail(id);      // run + full trace events + side-effect records
-await punk.explain(id);        // routeExplanation only
+await punk.explain(id);        // compact routeExplanation read; no full trace download
 await punk.savingsForRun(id);  // per-run cost/savings counters
 await punk.sideEffectsForRun(id);
 await punk.waitForRun(id);     // poll until completed/failed/blocked
@@ -394,4 +463,4 @@ All methods throw `Error("Punk API <METHOD> <path> failed: <status> <statusText>
 - [Anthropic SDK](https://punktechnologies.com/docs/anthropic-sdk)
 - [Claude Code](https://punktechnologies.com/docs/claude-code)
 - [Agent Observability & Tool Caching](https://punktechnologies.com/docs/agent-observability-tool-caching)
-- [examples/](https://github.com/PunkTechnologies/punk/tree/main/examples) — agent activation, SDK tool loop, OpenAI SDK, Anthropic SDK, OpenRouter, Vercel AI SDK, LangChain, Claude Code, raw curl
+- [examples/](https://github.com/PunkTechnologies/punk-sdk/tree/main/examples) — agent activation, SDK tool loop, OpenAI SDK, Anthropic SDK, OpenRouter, Vercel AI SDK, governed LangChain, Claude Code, raw curl
